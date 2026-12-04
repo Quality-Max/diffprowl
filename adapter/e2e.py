@@ -24,9 +24,25 @@ from js_closure import Graph
 from shadow import plan_shadow
 
 REPORT_SCHEMA = 2
-BASELINE_SCHEMA = 5
+BASELINE_SCHEMA = 6
 PLANNER_SCHEMA = 3
-SCOPE_KEYS = {"schema", "inputs", "external", "inert", "junit_reports", "failure_exit_codes"}
+SCOPE_KEYS = {"schema", "inputs", "external", "inert", "environment", "junit_reports", "failure_exit_codes"}
+ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+# `playwright test` options, Playwright 1.64. Selection options only choose which
+# collected cases run; every other known option can change how they behave.
+SELECTION_VALUE = {"--project", "--grep", "-g", "--grep-invert", "--test-list", "--test-list-invert", "--shard"}
+SELECTION_OPTIONAL = {"--only-changed"}
+SELECTION_FLAGS = {"--last-failed"}
+BEHAVIOUR_VALUE = {
+    "--config", "-c", "--workers", "-j", "--retries", "--repeat-each", "--timeout", "--global-timeout",
+    "--max-failures", "--reporter", "--output", "--browser", "--trace", "--tsconfig", "--update-source-method",
+}  # fmt: skip
+BEHAVIOUR_OPTIONAL = {"--update-snapshots", "-u"}
+BEHAVIOUR_FLAGS = {
+    "--headed", "--debug", "--forbid-only", "--fully-parallel", "--ignore-snapshots", "--pass-with-no-tests",
+    "--quiet", "--fail-on-flaky-tests", "--no-deps", "-x",
+}  # fmt: skip
+
 EXTERNAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}\Z")
 # The engine creates this directory with a `pending` marker. Removing the marker
 # tells it the native command has been started, so it must never start it again.
@@ -66,6 +82,61 @@ def read_tree():
     return Tree(entries, git("rev-parse", "HEAD").decode().strip(), clean)
 
 
+def classify_command(runner, command):
+    """Split a command into the part that can change behaviour and selection-only options.
+
+    Returns (behaviour, narrowed). Unknown options and unrecognized command shapes
+    fail closed: the whole command is behaviour and nothing counts as narrowing.
+    """
+    if runner != "playwright":
+        return list(command), False
+    start = next(
+        (
+            index + 2
+            for index, argument in enumerate(command[:-1])
+            if (Path(argument).name in {"playwright", "playwright.cmd"} or argument.endswith("/cli.js"))
+            and command[index + 1] == "test"
+        ),
+        None,
+    )
+    if start is None:
+        return list(command), False
+    behaviour, narrowed, index = list(command[:start]), False, start
+    rest = command[start:]
+    index = 0
+    while index < len(rest):
+        argument = rest[index]
+        option = argument.split("=", 1)[0] if argument.startswith("--") else argument
+        has_value = "=" in argument and argument.startswith("--")
+        follows = index + 1 < len(rest) and not rest[index + 1].startswith("-")
+        if argument == "--":
+            return list(command), False
+        if option in SELECTION_VALUE:
+            narrowed = True
+            index += 1 if has_value else 2
+        elif option in SELECTION_OPTIONAL or option in SELECTION_FLAGS:
+            narrowed = True
+            index += 2 if option in SELECTION_OPTIONAL and not has_value and follows else 1
+        elif option in BEHAVIOUR_VALUE:
+            width = 1 if has_value else 2
+            behaviour += rest[index : index + width]
+            index += width
+        elif option in BEHAVIOUR_OPTIONAL:
+            width = 2 if not has_value and follows else 1
+            behaviour += rest[index : index + width]
+            index += width
+        elif option in BEHAVIOUR_FLAGS:
+            behaviour.append(argument)
+            index += 1
+        elif argument.startswith("-"):
+            return list(command), False
+        else:
+            # A file or line filter.
+            narrowed = True
+            index += 1
+    return behaviour, narrowed
+
+
 def playwright_config(command):
     """The configuration file a Playwright command loads, as a path from the Git root."""
     for index, argument in enumerate(command):
@@ -76,7 +147,7 @@ def playwright_config(command):
     return next((name for name in DEFAULT_CONFIGS if Path(name).is_file()), None)
 
 
-def derive(state, groups, setup_groups, info):
+def derive(state, groups, setup_groups, info, known_groups=frozenset()):
     """Typed inputs, shared fingerprint and per-group dependencies for one observed inventory.
 
     Each spec's tests depend on `closure:<spec>`, the fingerprint of every tracked
@@ -105,7 +176,9 @@ def derive(state, groups, setup_groups, info):
                 roots |= files
                 if problem:
                     problems.add("unresolved_config_import")
-        for group in sorted(setup_groups) + sorted(groups - setup_groups):
+        # Baseline specs absent from a narrowed run keep their closures out of `shared`.
+        closure_groups = groups | {g for g in known_groups if g in entries}
+        for group in sorted(setup_groups) + sorted(closure_groups - setup_groups):
             files, problem = graph.closure(group) if group in entries else (frozenset(), "spec is not a tracked file")
             reached |= files
             if group in setup_groups:
@@ -117,7 +190,7 @@ def derive(state, groups, setup_groups, info):
                 unresolved[group] = problem
                 dependencies[group] = []
             else:
-                dependencies[group] = sorted([*dependencies[group], f"closure:{group}"])
+                dependencies[group] = sorted([*dependencies.get(group, []), f"closure:{group}"])
         for name in [info.get("config"), *info.get("setup", [])]:
             if name is not None and name not in roots:
                 # The runner loaded setup code that the configuration closure did not find.
@@ -130,19 +203,18 @@ def derive(state, groups, setup_groups, info):
     shared_files = {
         p: v for p, v in entries.items() if p not in owners and (p in roots or (p not in reached and p not in listed))
     }
-    shared = digest(
-        [
-            state.runner,
-            state.command,
-            scope,
-            state.runtime,
-            platform.system(),
-            platform.machine(),
-            state.engine_digest,
-            shared_files,
-            undeclared,
-        ]
-    )
+    # Each component is fingerprinted separately so a report can name what changed.
+    # Environment values are never fingerprinted alone: only inside `shared`.
+    components = {
+        "command": digest([state.runner, state.behaviour]),
+        "scope": digest(scope),
+        "runtime": digest(state.runtime),
+        "platform": digest([platform.system(), platform.machine()]),
+        "engine": digest(state.engine_digest),
+        "files": digest(shared_files),
+        "external": digest(undeclared),
+    }
+    shared = digest([components, state.environment])
     return types.SimpleNamespace(
         inputs={"symbols": symbols, "shared": shared},
         dependencies=dependencies,
@@ -150,6 +222,8 @@ def derive(state, groups, setup_groups, info):
         unresolved=unresolved,
         problems=sorted(problems),
         inert_overridden=overridden,
+        components=components,
+        shared_files={p: v[1] for p, v in shared_files.items()},
     )
 
 
@@ -195,6 +269,46 @@ def resolve(patterns, groups):
         {text for compiled in patterns.values() for text, c in compiled if not any(c.match(g) for g in groups)}
     )
     return dependencies, unmatched
+
+
+def resolve_unmatched(patterns, groups):
+    """The consumer patterns (as written) that match none of `groups`."""
+    compiled = [(text, glob(text)) for text in patterns]
+    return [text for text, pattern in compiled if not any(pattern.match(group) for group in groups)]
+
+
+def unexplained_removals(old, cases, inputs):
+    """Baseline cases missing from a full run that no source change explains.
+
+    A missing case is explained when its spec file is gone or changed (its closure
+    fingerprint differs), or when a new case appeared for the same project and spec,
+    as when a title carries a date computed at collection time.
+    """
+    added = {(c["project"], c["group"]) for node, c in cases.items() if node not in old["cases"]}
+    symbols, old_symbols = inputs["symbols"], old["evidence"]["symbols"]
+    groups = {c["group"] for c in cases.values()}
+    unexplained = []
+    for node, meta in old["cases"].items():
+        if node in cases:
+            continue
+        key, closure = (meta["project"], meta["group"]), f"closure:{meta['group']}"
+        if meta["group"] not in groups or key in added or symbols.get(closure) != old_symbols.get(closure):
+            continue
+        unexplained.append(node)
+    return unexplained
+
+
+def shared_changes(old, derived):
+    """Name the shared components that differ from the baseline; environment is the residue."""
+    if not old:
+        return None
+    changed = sorted(k for k, v in derived.components.items() if old["components"].get(k) != v)
+    files = sorted(
+        name
+        for name in old["shared_files"].keys() | derived.shared_files.keys()
+        if old["shared_files"].get(name) != derived.shared_files.get(name)
+    )
+    return {"components": changed or ["environment"], "files": files[:50], "files_changed": len(files)}
 
 
 def read_external(path):
@@ -360,6 +474,12 @@ def read_scope(path, runner):
             raise ObservationError("invalid input consumers")
     if not all(relative(name) for name in scope["inputs"]):
         raise ObservationError("invalid input path")
+    environment = scope.get("environment", {})
+    if not isinstance(environment, dict) or not all(
+        isinstance(n, str) and ENVIRONMENT_NAME.match(n) and kind in {"behaviour", "selection"}
+        for n, kind in environment.items()
+    ):
+        raise ObservationError("invalid environment declarations")
     inert = scope.get("inert", [])
     if not isinstance(inert, list) or not all(
         isinstance(p, str) and p.strip() and not p.startswith("/") for p in inert
@@ -400,6 +520,8 @@ def read_baseline(path, commit, runner):
         if not (isinstance(old["evidence"]["tests"], dict) and old["evidence"]["tests"]):
             raise ValueError("empty evidence")
         if not isinstance(old["cases"], dict) or not isinstance(old["unresolved"], list):
+            raise ValueError("missing case metadata")
+        if not isinstance(old["components"], dict) or not isinstance(old["shared_files"], dict):
             raise ValueError("missing case metadata")
         if not isinstance(old["version"], str) or old["runner"] != runner:
             raise ValueError("other runner")
@@ -462,6 +584,17 @@ def prepare(args, command, state):
     }
     state.engine_digest = hashlib.sha256(args.engine.read_bytes()).hexdigest()
     state.runner, state.command, state.runtime = args.runner, command, args.runtime_id
+    state.behaviour, narrowed_by_argv = classify_command(args.runner, command)
+    declared_environment = state.scope.get("environment", {})
+    state.environment = sorted(
+        (name, os.environ.get(name)) for name, kind in declared_environment.items() if kind == "behaviour"
+    )
+    narrowed_by_environment = any(
+        os.environ.get(name) for name, kind in declared_environment.items() if kind == "selection"
+    )
+    state.narrowed = sorted(
+        source for source, flag in (("argv", narrowed_by_argv), ("environment", narrowed_by_environment)) if flag
+    )
 
     def current():
         try:
@@ -529,7 +662,8 @@ def finish(args, state, directory, code, elapsed):
     groups = {case["group"] for case in cases.values()}
     setup_groups = {c["group"] for c in cases.values() if c["project"] in info.get("setup_projects", ())}
     # Consumer patterns resolve against the observed inventory; the baseline records the result.
-    derived = derive(state, groups, setup_groups, info)
+    known = {c["group"] for c in state.old["cases"].values()} if state.old else set()
+    derived = derive(state, groups, setup_groups, info, known)
     inputs, dependencies, unmatched = derived.inputs, derived.dependencies, derived.unmatched
     unresolved, problems = derived.unresolved, derived.problems
     mapped = {group for group, keys in dependencies.items() if keys}
@@ -538,7 +672,16 @@ def finish(args, state, directory, code, elapsed):
         reason, reusable = "inputs_changed_during_run", False
         complete = False
         receipt_problem = "source or input verification changed during execution"
-    elif complete and unmatched:
+    elif (
+        complete
+        and unmatched
+        and not (
+            # A narrowed run need not contain every consumer the full baseline matched.
+            state.narrowed
+            and state.old
+            and not resolve_unmatched(unmatched, {c["group"] for c in state.old["cases"].values()})
+        )
+    ):
         reason, reusable = "unknown_consumer", False
     elif complete and not reason:
         reason = problems[0] if problems else None
@@ -549,23 +692,29 @@ def finish(args, state, directory, code, elapsed):
             except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
                 reason = "planner_unavailable"
         if not reason:
-            # The bounded decision. Later expansions are measured against it.
-            planned = plan["selected"]
+            old_cases = state.old["cases"]
+            new = sorted(cases.keys() - old_cases.keys())
+            # The bounded decision: planned baseline cases that ran, and every new case.
+            planned = sorted((set(plan["selected"]) & cases.keys()) | set(new))
+            for node in new:
+                plan["reasons"][node] = "new case"
             if version != state.old["version"]:
                 reason = "runner_version_changed"
-            elif cases.keys() != state.old["evidence"]["tests"].keys():
+            elif not state.narrowed and unexplained_removals(state.old, cases, inputs):
                 reason = "collection_changed"
     planning_seconds = time.monotonic() - started
     if not complete and reason != "inputs_changed_during_run":
         reason = "incomplete_run"
-    selected = sorted(cases if reason else plan["selected"])
+    selected = sorted(cases if reason else planned)
     if reason:
         by_reason = {reason: len(selected)} if selected else {}
     else:
         old_unresolved = set(state.old["unresolved"])
         old_cases = state.old["cases"]
         by_reason = collections.Counter(
-            "input_changed"
+            "new_case"
+            if plan["reasons"][node] == "new case"
+            else "input_changed"
             if plan["reasons"][node] == "tracked input changed"
             else "unresolved_import"
             if old_cases.get(node, {}).get("group") in old_unresolved
@@ -601,13 +750,17 @@ def finish(args, state, directory, code, elapsed):
             unmatched_consumers=unmatched if complete else [],
             unresolved_imports=unresolved,
             inert_overridden=derived.inert_overridden,
+            narrowed=getattr(state, "narrowed", []),
+            new_cases=len(cases.keys() - state.old["cases"].keys()) if state.old and complete else None,
+            shared_changes=shared_changes(state.old, derived) if reason == "shared_input_changed" else None,
             planning_seconds=planning_seconds,
             full_run_seconds=elapsed,
         ),
     )
     if args.identities and identities:
         write_private(args.identities, identities)
-    if reported and reusable and complete:
+    # A narrowed run's inventory is partial: it never becomes a baseline.
+    if reported and reusable and complete and not state.narrowed:
         # Red runs keep their receipts: failed and not-run cases are recorded as not
         # passed, so a later plan always selects them and never reuses them.
         tests = {
@@ -623,6 +776,8 @@ def finish(args, state, directory, code, elapsed):
                 "version": version,
                 "cases": {node: {"group": c["group"], "project": c["project"]} for node, c in cases.items()},
                 "unresolved": sorted(unresolved),
+                "components": derived.components,
+                "shared_files": derived.shared_files,
                 "evidence": {**inputs, "tests": tests},
             },
         )
@@ -655,6 +810,9 @@ def report(args, state, **fields):
         "unmatched_consumers": [],
         "unresolved_imports": {},
         "inert_overridden": [],
+        "narrowed": [],
+        "new_cases": None,
+        "shared_changes": None,
         "selected_by_reason": {},
         "planning_seconds": getattr(state, "planning_seconds", None),
         "full_run_seconds": None,
