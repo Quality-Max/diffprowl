@@ -372,6 +372,48 @@ class ImportClosures(FakePlaywrightRepository):
         self.assertEqual(report["expand_reason"], "shared_input_changed")
 
 
+class InertFiles(FakePlaywrightRepository):
+    FILES = {
+        "README.md": "# App\n",
+        "docs/runbook.md": "Start the stack.\n",
+        "scripts/report/summary.cjs": "console.log('summary');\n",
+        "scripts/report/format.ts": "export const format = (s) => `[${s}]`;\n",
+        ".github/workflows/e2e.yml": "on: push\n",
+        "tests/a.spec.ts": "test('one'\n",
+        "tests/b.spec.ts": "import { format } from '../scripts/report/format';\ntest('two'\n",
+    }
+    SCOPE = {"schema": 2, "inputs": {}, "inert": ["README.md", "docs/**", "scripts/report/**"]}
+    DOCS = {
+        "README.md": "# App, revised\n",
+        "docs/runbook.md": "Restart first.\n",
+        "scripts/report/summary.cjs": "//\n",
+    }
+
+    def test_a_docs_only_commit_reuses_everything_reusable(self):
+        self.observe("base")
+        self.commit(self.DOCS)
+        report = self.observe("docs", "base")
+        self.assertEqual((report["expand_reason"], report["selected"]), (None, []))
+        self.assertEqual(report["inert_overridden"], ["scripts/report/format.ts"])
+
+    def test_without_an_inert_list_the_same_commit_expands(self):
+        self.commit({"scope.json": json.dumps({"schema": 2, "inputs": {}})})
+        self.observe("base")
+        self.commit(self.DOCS)
+        self.assertEqual(self.observe("docs", "base")["expand_reason"], "shared_input_changed")
+
+    def test_an_inert_file_a_spec_imports_still_selects_that_spec(self):
+        self.observe("base")
+        self.commit({"scripts/report/format.ts": "export const format = (s) => `<${s}>`;\n"})
+        report, groups = self.selected_groups("format", "base")
+        self.assertEqual((report["expand_reason"], groups), (None, ["tests/b.spec.ts"]))
+
+    def test_unlisted_workflow_files_stay_shared(self):
+        self.observe("base")
+        self.commit({".github/workflows/e2e.yml": "on: [push, pull_request]\n"})
+        self.assertEqual(self.observe("workflow", "base")["expand_reason"], "shared_input_changed")
+
+
 class NeverBlocksTheNativeRun(unittest.TestCase):
     """Every pre-run problem still runs the command once and returns its status."""
 

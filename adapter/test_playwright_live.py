@@ -318,3 +318,14 @@ class ComposeStackSuite(unittest.TestCase):
                     self.observe(edited.replace("/", "-"), "base")["expand_reason"], "shared_input_changed"
                 )
                 git(self.root, "revert", "--no-edit", "HEAD")
+
+    def test_docs_and_reporting_scripts_are_inert_unless_a_spec_imports_them(self):
+        self.observe("base")
+        same = self.observe("same", "base")
+        self.commit({"docs/runbook.md": "# Runbook\n\nRestart first.\n", "scripts/report/summary.cjs": "//\n"})
+        docs = self.observe("docs", "base")
+        self.assertEqual((docs["expand_reason"], docs["selected"]), (None, same["selected"]))
+        self.assertEqual(docs["inert_overridden"], ["scripts/report/format.ts"])
+        self.edit("scripts/report/format.ts", "\n// edited\n")
+        report = self.observe("format", "base")
+        self.assertEqual(report["_groups"], sorted({*same["_groups"], "tests/b-api-legacy.spec.ts"}))

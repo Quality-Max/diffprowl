@@ -193,6 +193,7 @@ fn run_unobserved(args: &[String], command: &[String]) -> i32 {
             "external_inputs": null,
             "unmatched_consumers": [],
             "unresolved_imports": {},
+            "inert_overridden": [],
             "selected_by_reason": {},
             "planning_seconds": null,
             "full_run_seconds": started.elapsed().as_secs_f64(),
