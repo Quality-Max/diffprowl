@@ -13,6 +13,10 @@ function warn(error) {
   }
 }
 
+function relative(file) {
+  return file ? path.relative(process.cwd(), file).split(path.sep).join('/') : null;
+}
+
 module.exports = class DiffProwlReporter {
   printsToStdio() {
     return false;
@@ -24,6 +28,12 @@ module.exports = class DiffProwlReporter {
       this.version = config.version;
       this.maxFailures = config.maxFailures;
       this.globalError = false;
+      // Setup code shared by every test: the observer checks that its own static
+      // analysis of the configuration found the same files.
+      this.configFile = relative(config.configFile);
+      this.globalSetup = [config.globalSetup, config.globalTeardown].flat().filter(Boolean).map(relative);
+      this.setupProjects = [...new Set(config.projects.flatMap(project =>
+        [...(project.dependencies || []), ...(project.teardown ? [project.teardown] : [])]))];
     } catch (error) {
       this.tests = undefined;
       warn(error);
@@ -41,7 +51,7 @@ module.exports = class DiffProwlReporter {
       const cases = this.tests.map(test => ({
         id: test.id, // Includes project, title path and repeat index.
         project: test.parent.project()?.name ?? null,
-        group: path.relative(process.cwd(), test.location.file).split(path.sep).join('/'),
+        group: relative(test.location.file),
         titlePath: test.titlePath().slice(3), // Drops the root, project and file suites.
         line: test.location.line,
         outcome: test.outcome(),
@@ -54,6 +64,9 @@ module.exports = class DiffProwlReporter {
         status: result.status,
         globalError: this.globalError,
         maxFailures: this.maxFailures,
+        configFile: this.configFile,
+        globalSetup: this.globalSetup,
+        setupProjects: this.setupProjects,
         cases,
       }), {flag: 'wx', mode: 0o600});
     } catch (error) {

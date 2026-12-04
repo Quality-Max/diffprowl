@@ -115,6 +115,43 @@ Unmapped cases and skipped or retried cases stay in the plan. Input ownership is
 declared by the application. Browser traffic and mobile UI actions do not prove
 which other tests consume a backend service.
 
+### Import closures of Playwright specs
+
+For Playwright, each spec's cases depend on the static import closure of the spec:
+every tracked file it can load through `import … from`, `export … from`,
+`import type`, side-effect imports, and `require()`, `require.resolve()` or `import()`
+with a literal argument, including JSON modules, index files, extension resolution,
+helper-to-helper chains and cycles. An edit to a helper selects every spec whose
+closure contains it, so a helper imported by most specs selects most of the suite.
+Granularity is the spec file; individual exports are not tracked.
+
+A spec whose closure cannot be resolved statically is unobserved: its cases are
+always selected, with reason `unresolved_import`, and the report lists it in
+`unresolved_imports`. That covers a computed specifier, `createRequire`, a path alias
+or `#imports` entry, a bare specifier with no installed package, a workspace package
+linked into the repository, an import of an untracked or ignored file, and an import
+leaving the repository. Installed packages are not followed: the lockfile and
+`node_modules` remain shared inputs.
+
+The configuration file (from `--config`, or Playwright's default names) and every
+relative string literal in it that resolves to a tracked module, such as
+`globalSetup` and `globalTeardown`, form the setup closure. It stays shared, as do
+the closures of setup and teardown projects. When the runner reports setup code the
+configuration closure did not find, the plan expands with
+`unrecognized_global_setup`. A tracked file that no closure reaches stays shared.
+
+**Files read at runtime are invisible to closures.** Test data loaded with
+`fs.readFileSync`, a directory listing, or a file a helper locates by computed path
+is not an import. Declare such a file in `inputs` with its consumers, or leave it
+shared. Deleting a spec while keeping a helper only it imported makes that helper
+shared, which expands the next plan.
+
+Closures depend on the observed list of spec files, which a selective runner would
+take from `playwright test --list`. The observer therefore plans after the run from
+the tree verified before it, and never from the observed outcomes.
+`planning_seconds` measures that work. `selected_by_reason` counts the selected
+cases per reason.
+
 ### Inputs outside the repository
 
 A system under test that runs from container images, or any other input outside
@@ -247,7 +284,7 @@ expand the plan. An incomplete report has `complete: false` and
 `omitted_failures: null`. Check these fields independently of the native exit
 status. The normal CI gate still receives the runner's status. Selection counts
 measure cases. The timing fields record planning and full-suite execution separately.
-This is report schema 2 and baseline schema 3. An older baseline is not
+This is report schema 2 and baseline schema 4. An older baseline is not
 reinterpreted; it gives `baseline_schema_unsupported`. Plans use planner schema 3.
 
 [Playwright reporter API](https://playwright.dev/docs/api/class-reporter) ·

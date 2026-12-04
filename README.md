@@ -473,7 +473,9 @@ inventory independently of observed test dependencies.
 Schema 3 adds `external:<name>` for inputs outside the repository, such as a
 container image digest. A changed value selects its consumers. A removed external
 key expands with `removed_external_input`, and an added one with `inventory_changed`.
-Schema 1 and 2 requests are unchanged and reject `external:` keys.
+Schema 1 and 2 requests are unchanged and reject `external:` keys. In schema 3, each
+`closure:<file>` key belongs to one test file: an added key keeps existing evidence,
+and a removed key selects the tests that depended on it.
 
 An expanded schema 2 or 3 result includes one `expand_reason` code in priority
 order: `no_baseline`, `shared_input_changed`, `removed_module`,

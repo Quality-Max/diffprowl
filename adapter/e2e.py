@@ -20,16 +20,20 @@ import types
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from js_closure import Graph
 from shadow import plan_shadow
 
 REPORT_SCHEMA = 2
-BASELINE_SCHEMA = 3
+BASELINE_SCHEMA = 4
 PLANNER_SCHEMA = 3
 SCOPE_KEYS = {"schema", "inputs", "external", "junit_reports", "failure_exit_codes"}
 EXTERNAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}\Z")
 # The engine creates this directory with a `pending` marker. Removing the marker
 # tells it the native command has been started, so it must never start it again.
 STATE_ENV = "DIFFPROWL_OBSERVER_STATE"
+# Playwright's own search order when no --config is given.
+DEFAULT_CONFIGS = [f"playwright.config.{ext}" for ext in ("ts", "js", "mts", "mjs", "cts", "cjs")]
+Tree = collections.namedtuple("Tree", "entries commit clean")
 
 
 def digest(value):
@@ -44,7 +48,7 @@ class ObservationError(ValueError):
     """A diagnostic independent of user- and runner-supplied strings."""
 
 
-def snapshot(scope, engine, runner, command, runtime, external):
+def read_tree():
     # Use index blob IDs and modes. A dirty tree cannot supply reusable evidence.
     if git("rev-parse", "--show-prefix").strip():
         raise ObservationError("run from the application Git root")
@@ -59,23 +63,80 @@ def snapshot(scope, engine, runner, command, runtime, external):
     clean = ordinary and subprocess.run(["git", "diff-files", "--quiet", "--ignore-submodules=none"]).returncode == 0
     clean = clean and subprocess.run(["git", "diff-index", "--cached", "--quiet", "HEAD"]).returncode == 0
     clean = clean and not git("ls-files", "--others", "--exclude-standard", "-z")
+    return Tree(entries, git("rev-parse", "HEAD").decode().strip(), clean)
+
+
+def playwright_config(command):
+    """The configuration file a Playwright command loads, as a path from the Git root."""
+    for index, argument in enumerate(command):
+        if argument.startswith("--config="):
+            return os.path.normpath(argument.split("=", 1)[1])
+        if argument in {"-c", "--config"} and index + 1 < len(command):
+            return os.path.normpath(command[index + 1])
+    return next((name for name in DEFAULT_CONFIGS if Path(name).is_file()), None)
+
+
+def derive(state, groups, setup_groups, info):
+    """Typed inputs, shared fingerprint and per-group dependencies for one observed inventory.
+
+    Each spec's tests depend on `closure:<spec>`, the fingerprint of every tracked
+    file its static import closure reaches. Files no closure reaches stay shared, as do
+    the closures of the configuration, global setup and teardown, and setup projects.
+    """
+    entries, scope = state.tree.entries if state.tree else {}, state.scope
     owners = scope["inputs"]
     declared = scope.get("external", {})
     symbols = {f"file:{p}": digest(entries[p]) for p in owners if p in entries}
     # Values are hashed: a digest list or version string never reaches an artifact.
-    symbols.update({f"external:{n}": digest(["external", v]) for n, v in external.items() if n in declared})
-    undeclared = {n: digest(["external", v]) for n, v in external.items() if n not in declared}
-    shared = {p: v for p, v in entries.items() if p not in owners}
-    return (
-        {
-            "symbols": symbols,
-            "shared": digest(
-                [runner, command, scope, runtime, platform.system(), platform.machine(), engine, shared, undeclared]
-            ),
-        },
-        git("rev-parse", "HEAD").decode().strip(),
-        clean and bool(runtime) and owners.keys() <= entries.keys(),
+    symbols.update(
+        {f"external:{n}": digest(["external", v]) for n, v in state.external_values.items() if n in declared}
     )
+    undeclared = {n: digest(["external", v]) for n, v in state.external_values.items() if n not in declared}
+    dependencies, unmatched = resolve(consumers(scope), groups)
+    reached, roots, unresolved, problems = set(), set(), {}, set()
+    if state.runner == "playwright":
+        graph = Graph(Path.cwd(), entries)
+        config = playwright_config(state.command)
+        if config is not None:
+            if config not in entries:
+                problems.add("unrecognized_config")
+            else:
+                files, problem = graph.config_closure(config)
+                roots |= files
+                if problem:
+                    problems.add("unresolved_config_import")
+        for group in sorted(setup_groups) + sorted(groups - setup_groups):
+            files, problem = graph.closure(group) if group in entries else (frozenset(), "spec is not a tracked file")
+            reached |= files
+            if group in setup_groups:
+                # Tests of other projects depend on a setup project: its closure is shared.
+                roots |= files
+            symbols[f"closure:{group}"] = digest([sorted((name, entries[name]) for name in files), problem])
+            if problem:
+                # Unobserved: no dependencies, so every plan selects its tests.
+                unresolved[group] = problem
+                dependencies[group] = []
+            else:
+                dependencies[group] = sorted([*dependencies[group], f"closure:{group}"])
+        for name in [info.get("config"), *info.get("setup", [])]:
+            if name is not None and name not in roots:
+                # The runner loaded setup code that the configuration closure did not find.
+                problems.add("unrecognized_config" if name == info.get("config") else "unrecognized_global_setup")
+    shared_files = {p: v for p, v in entries.items() if p not in owners and (p in roots or p not in reached)}
+    shared = digest(
+        [
+            state.runner,
+            state.command,
+            scope,
+            state.runtime,
+            platform.system(),
+            platform.machine(),
+            state.engine_digest,
+            shared_files,
+            undeclared,
+        ]
+    )
+    return {"symbols": symbols, "shared": shared}, dependencies, unmatched, unresolved, sorted(problems)
 
 
 def glob(pattern):
@@ -191,7 +252,7 @@ def playwright(directory):
             outcome = "passed"
         else:
             outcome = "non_reusable"
-        node = add_case(cases, identifier(test["id"]), {"group": test["group"], "outcome": outcome})
+        node = add_case(cases, identifier(test["id"]), {"group": test["group"], "outcome": outcome, "project": project})
         identities[node] = {
             "project": project,
             "group": test["group"],
@@ -205,7 +266,12 @@ def playwright(directory):
         raise ObservationError("unexplained Playwright case that did not run")
     if max_failures and sum(c["outcome"] == "failed" for c in cases.values()) >= max_failures:
         raise ObservationError("Playwright stopped at --max-failures")
-    return cases, identifier(data["version"]), identities
+    info = {
+        "config": data["configFile"],
+        "setup": [name for name in data["globalSetup"] if name is not None],
+        "setup_projects": set(data["setupProjects"]),
+    }
+    return cases, identifier(data["version"]), identities, info
 
 
 class JUnitTree(ET.TreeBuilder):
@@ -258,11 +324,11 @@ def junit(directory, reports):
                 else:
                     outcome = "passed"
                 title = identifier(case.get("name"))
-                node = add_case(cases, [name, group, title], {"group": group, "outcome": outcome})
+                node = add_case(cases, [name, group, title], {"group": group, "outcome": outcome, "project": None})
                 identities[node] = {"group": group, "name": title, "report": name}
         if len(cases) - before != sum(1 for _ in root.iter("testcase")):
             raise ObservationError("unrecognized JUnit suite structure")
-    return cases, "junit", identities
+    return cases, "junit", identities, {}
 
 
 def read_scope(path, runner):
@@ -314,6 +380,8 @@ def read_baseline(path, commit, runner):
             raise ValueError("invalid commit")
         if not (isinstance(old["evidence"]["tests"], dict) and old["evidence"]["tests"]):
             raise ValueError("empty evidence")
+        if not isinstance(old["cases"], dict) or not isinstance(old["unresolved"], list):
+            raise ValueError("missing case metadata")
         if not isinstance(old["version"], str) or old["runner"] != runner:
             raise ValueError("other runner")
     except (ValueError, TypeError, KeyError):
@@ -354,7 +422,12 @@ def write_private(path, value):
 
 
 def prepare(args, command, state):
-    """Everything decided before the native run. Fills `state` as far as it gets."""
+    """Everything decided before the native run. Fills `state` as far as it gets.
+
+    Planning waits for the observed inventory: closures need the list of spec files,
+    which a selective runner would obtain from `playwright test --list` before running.
+    The plan uses the pre-run tree and never the observed outcomes.
+    """
     output = args.output.resolve()
     try:
         output.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -362,23 +435,26 @@ def prepare(args, command, state):
         raise ObservationError("use a new output directory") from None
     state.output = output
     state.scope = read_scope(args.scope, args.runner)
-    external = read_external(args.external_inputs)
+    state.external_values = read_external(args.external_inputs)
     declared = state.scope.get("external", {})
     state.external = {
-        "undeclared": sorted(external.keys() - declared.keys()),
-        "missing": sorted(declared.keys() - external.keys()),
+        "undeclared": sorted(state.external_values.keys() - declared.keys()),
+        "missing": sorted(declared.keys() - state.external_values.keys()),
     }
-    engine_digest = hashlib.sha256(args.engine.read_bytes()).hexdigest()
+    state.engine_digest = hashlib.sha256(args.engine.read_bytes()).hexdigest()
+    state.runner, state.command, state.runtime = args.runner, command, args.runtime_id
 
     def current():
         try:
-            return snapshot(state.scope, engine_digest, args.runner, command, args.runtime_id, external)
+            return read_tree()
         except (OSError, subprocess.SubprocessError):
-            return None, None, False
+            return None
 
     state.current = current
-    started = time.monotonic()
-    state.inputs, state.commit, state.reusable = current()
+    state.tree = current()
+    state.commit = state.tree and state.tree.commit
+    state.reusable = bool(state.tree and state.tree.clean and args.runtime_id)
+    state.reusable = state.reusable and state.scope["inputs"].keys() <= state.tree.entries.keys()
     state.old, state.reason = (
         read_baseline(args.baseline, state.commit, args.runner) if state.commit else (None, "unverified_inputs")
     )
@@ -389,24 +465,16 @@ def prepare(args, command, state):
         state.reason = "undeclared_external_input"
     elif state.reason is None and state.external["missing"]:
         state.reason = "missing_external_input"
-    if not state.reason:
-        try:
-            state.plan = plan_shadow(state.inputs, state.old["evidence"], output, args.engine, schema=PLANNER_SCHEMA)
-            state.reason = state.plan.get("expand_reason") or state.plan.get("transport_fallback")
-        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-            state.reason = "planner_unavailable"
-    state.planning_seconds = time.monotonic() - started
-    state.planned_before_run = None if state.reason else state.plan["selected"]
 
 
 def read_receipt(args, state, directory, code):
     if directory is None:
         raise ObservationError("no private results directory")
     if args.runner == "playwright":
-        cases, version, identities = playwright(Path(directory))
+        cases, version, identities, info = playwright(Path(directory))
         failure_codes = [1]
     else:
-        cases, version, identities = junit(Path(directory), state.scope["junit_reports"])
+        cases, version, identities, info = junit(Path(directory), state.scope["junit_reports"])
         failure_codes = state.scope.get("failure_exit_codes", [1])
     outcomes = {case["outcome"] for case in cases.values()}
     complete = (
@@ -419,16 +487,16 @@ def read_receipt(args, state, directory, code):
     if args.runner == "appium" and code and (not state.old or cases.keys() != state.old["evidence"]["tests"].keys()):
         # JUnit XML from a failed lane can silently lose cases; the reporter's inventory cannot.
         raise ObservationError("failing inventory could not be matched to a baseline")
-    return cases, version, identities
+    return cases, version, identities, info
 
 
 def finish(args, state, directory, code, elapsed):
     """Classify the native run. Returns nothing; every outcome goes to report.json."""
-    cases, version, identities = {}, None, {}
+    cases, version, identities, info = {}, None, {}, {}
     complete = False
     receipt_problem = None
     try:
-        cases, version, identities = read_receipt(args, state, directory, code)
+        cases, version, identities, info = read_receipt(args, state, directory, code)
         complete = True
     except ObservationError as error:
         receipt_problem = str(error)
@@ -438,25 +506,52 @@ def finish(args, state, directory, code, elapsed):
         receipt_problem = "unreadable or invalid runner report"
 
     reason, reusable = state.reason, state.reusable
+    started = time.monotonic()
+    groups = {case["group"] for case in cases.values()}
+    setup_groups = {c["group"] for c in cases.values() if c["project"] in info.get("setup_projects", ())}
     # Consumer patterns resolve against the observed inventory; the baseline records the result.
-    groups, unmatched = resolve(consumers(state.scope), {case["group"] for case in cases.values()})
-    mapped = {group for group, keys in groups.items() if keys}
-    if state.current() != (state.inputs, state.commit, state.reusable):
+    inputs, dependencies, unmatched, unresolved, problems = derive(state, groups, setup_groups, info)
+    mapped = {group for group, keys in dependencies.items() if keys}
+    plan, planned = {}, None
+    if state.current() != state.tree:
         reason, reusable = "inputs_changed_during_run", False
         complete = False
         receipt_problem = "source or input verification changed during execution"
     elif complete and unmatched:
         reason, reusable = "unknown_consumer", False
-    elif complete and state.old and not reason:
-        if version != state.old["version"]:
-            reason = "runner_version_changed"
-        elif cases.keys() != state.old["evidence"]["tests"].keys():
-            reason = "collection_changed"
+    elif complete and not reason:
+        reason = problems[0] if problems else None
+        if not reason:
+            try:
+                plan = plan_shadow(inputs, state.old["evidence"], state.output, args.engine, schema=PLANNER_SCHEMA)
+                reason = plan.get("expand_reason") or plan.get("transport_fallback")
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                reason = "planner_unavailable"
+        if not reason:
+            # The bounded decision. Later expansions are measured against it.
+            planned = plan["selected"]
+            if version != state.old["version"]:
+                reason = "runner_version_changed"
+            elif cases.keys() != state.old["evidence"]["tests"].keys():
+                reason = "collection_changed"
+    planning_seconds = time.monotonic() - started
     if not complete and reason != "inputs_changed_during_run":
         reason = "incomplete_run"
-    selected = sorted(cases if reason else state.plan["selected"])
+    selected = sorted(cases if reason else plan["selected"])
+    if reason:
+        by_reason = {reason: len(selected)} if selected else {}
+    else:
+        old_unresolved = set(state.old["unresolved"])
+        old_cases = state.old["cases"]
+        by_reason = collections.Counter(
+            "input_changed"
+            if plan["reasons"][node] == "tracked input changed"
+            else "unresolved_import"
+            if old_cases.get(node, {}).get("group") in old_unresolved
+            else "not_reusable"
+            for node in selected
+        )
     failed = sorted(node for node, case in cases.items() if case["outcome"] in {"failed", "error"})
-    planned = state.planned_before_run
     reported = write(
         state.output / "report.json",
         report(
@@ -468,17 +563,23 @@ def finish(args, state, directory, code, elapsed):
             receipt_problem=receipt_problem,
             observed=len(cases),
             not_run=sum(case["outcome"] == "not_run" for case in cases.values()),
+            planned_before_run=planned,
             selected=selected,
             selected_by_group=dict(
                 collections.Counter(
-                    cases[node]["group"] if cases[node]["group"] in mapped else "(unmapped)" for node in selected
+                    cases[node]["group"] if cases[node]["group"] in mapped else "(unmapped)"
+                    for node in selected
+                    if node in cases
                 )
             ),
+            selected_by_reason=dict(by_reason),
             failures=failed,
             omitted_failures=(
                 sorted(set(failed) - set(planned if planned is not None else selected)) if complete else None
             ),
             unmatched_consumers=unmatched if complete else [],
+            unresolved_imports=unresolved,
+            planning_seconds=planning_seconds,
             full_run_seconds=elapsed,
         ),
     )
@@ -488,7 +589,7 @@ def finish(args, state, directory, code, elapsed):
         # Red runs keep their receipts: failed and not-run cases are recorded as not
         # passed, so a later plan always selects them and never reuses them.
         tests = {
-            node: {"passed": case["outcome"] == "passed", "dependencies": groups[case["group"]]}
+            node: {"passed": case["outcome"] == "passed", "dependencies": dependencies[case["group"]]}
             for node, case in cases.items()
         }
         write(
@@ -498,7 +599,9 @@ def finish(args, state, directory, code, elapsed):
                 "runner": args.runner,
                 "commit": state.commit,
                 "version": version,
-                "evidence": {**state.inputs, "tests": tests},
+                "cases": {node: {"group": c["group"], "project": c["project"]} for node, c in cases.items()},
+                "unresolved": sorted(unresolved),
+                "evidence": {**inputs, "tests": tests},
             },
         )
     print(
@@ -521,13 +624,15 @@ def report(args, state, **fields):
         "pre_run_problem": getattr(state, "problem", None),
         "observed": 0,
         "not_run": 0,
-        "planned_before_run": getattr(state, "planned_before_run", None),
+        "planned_before_run": None,
         "selected": [],
         "selected_by_group": {},
         "failures": [],
         "omitted_failures": None,
         "external_inputs": getattr(state, "external", None),
         "unmatched_consumers": [],
+        "unresolved_imports": {},
+        "selected_by_reason": {},
         "planning_seconds": getattr(state, "planning_seconds", None),
         "full_run_seconds": None,
     }

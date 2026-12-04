@@ -24,6 +24,10 @@ consumers pin; see `build.json` in each release for the producing workflow run.
   and the `removed_external_input` reason; schemas 1 and 2 are unchanged.
 - Schema 2 scopes accept glob consumer patterns resolved against the observed inventory
   and reject unknown keys. E2E baseline schema 3.
+- Per-spec static import closures for Playwright JS/TS specs (`closure:<spec>` inputs).
+  Unresolvable imports make a spec unobserved and always selected; configuration, global
+  setup and setup-project closures stay shared. Planning now uses the observed spec list.
+  Reports add `selected_by_reason` and `unresolved_imports`. E2E baseline schema 4.
 
 ## [0.2.0-rc.2]
 
