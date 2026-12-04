@@ -189,6 +189,8 @@ fn run_unobserved(args: &[String], command: &[String]) -> i32 {
             "selected_by_group": {},
             "failures": [],
             "omitted_failures": null,
+            "external_inputs": null,
+            "unmatched_consumers": [],
             "planning_seconds": null,
             "full_run_seconds": started.elapsed().as_secs_f64(),
         });
@@ -295,7 +297,7 @@ fn cli() -> Result<i32> {
         }
         Some("help" | "--help" | "-h") | None => {
             println!(
-                "diffprowl demo OUTPUT_DIR [SEEDS=32] [REPETITIONS=25]\ndiffprowl run OUTPUT_DIR DEFECT [SEEDS=32] [BASELINE_EVIDENCE.json]\ndiffprowl replay REPLAY.json\ndiffprowl shadow-plan REQUEST.json\ndiffprowl observe <playwright|appium> --scope SCOPE.json --output NEW_DIR [--baseline BASELINE.json] [--runtime-id ID] [--identities NEW_PRIVATE_FILE] -- FULL_COMMAND ...\ndiffprowl qualify REPOSITORY SCOPE.json CAMPAIGN.json OUTPUT_DIR [--python PYTHON] [--timeout SECONDS] [--full-every N]\n\nDefects: none, double_release, missing_authorization, lost_cancellation, double_settlement, duplicate_submission\nExit codes: 0 success/matching replay, 1 detected regression or failed experiment, 2 invalid input/I/O.\nobserve exits with the observed command's status; 2 only when no command follows --.\nLocal fixture only. Evidence is trusted local input, not a signed CI attestation."
+                "diffprowl demo OUTPUT_DIR [SEEDS=32] [REPETITIONS=25]\ndiffprowl run OUTPUT_DIR DEFECT [SEEDS=32] [BASELINE_EVIDENCE.json]\ndiffprowl replay REPLAY.json\ndiffprowl shadow-plan REQUEST.json\ndiffprowl observe <playwright|appium> --scope SCOPE.json --output NEW_DIR [--baseline BASELINE.json] [--runtime-id ID] [--external-inputs NAMES.json] [--identities NEW_PRIVATE_FILE] -- FULL_COMMAND ...\ndiffprowl qualify REPOSITORY SCOPE.json CAMPAIGN.json OUTPUT_DIR [--python PYTHON] [--timeout SECONDS] [--full-every N]\n\nDefects: none, double_release, missing_authorization, lost_cancellation, double_settlement, duplicate_submission\nExit codes: 0 success/matching replay, 1 detected regression or failed experiment, 2 invalid input/I/O.\nobserve exits with the observed command's status; 2 only when no command follows --.\nLocal fixture only. Evidence is trusted local input, not a signed CI attestation."
             );
             Ok(0)
         }

@@ -43,6 +43,7 @@ pub enum ExpandReason {
     EmptyBaseline,
     SharedInputChanged,
     RemovedModule,
+    RemovedExternalInput,
     InventoryChanged,
 }
 
@@ -55,11 +56,15 @@ enum InputKind {
     Module,
     Session,
     Unobserved,
+    External,
 }
 
-fn input_kind(key: &str) -> Option<InputKind> {
+/// Schema 3 adds `external:<name>`: an input outside the repository, such as a
+/// container image digest, whose consumers the application declares.
+fn input_kind(key: &str, schema: u32) -> Option<InputKind> {
     use InputKind::*;
     match key.split_once(':') {
+        Some(("external", name)) if schema >= 3 && !name.trim().is_empty() => Some(External),
         Some(("function", name)) if !name.is_empty() => Some(Function),
         Some(("file", path)) if !path.is_empty() => Some(File),
         Some(("directory", _)) => Some(Directory),
@@ -82,20 +87,29 @@ fn inventory_expansion(request: &Request, old: &Baseline) -> Option<ExpandReason
     }
 
     let mut inventory_changed = old.symbols.is_empty() || request.symbols.is_empty();
-    for key in old
+    let removed: Vec<_> = old
         .symbols
         .keys()
         .filter(|key| !request.symbols.contains_key(*key))
+        .collect();
+    if removed
+        .iter()
+        .any(|key| input_kind(key, request.schema) == Some(InputKind::Module))
     {
-        match input_kind(key) {
-            Some(InputKind::Module) => return Some(RemovedModule),
+        return Some(RemovedModule);
+    }
+    for key in removed {
+        match input_kind(key, request.schema) {
+            // The environment no longer supplies an input that evidence depended on.
+            Some(InputKind::External) => return Some(RemovedExternalInput),
             Some(InputKind::Function | InputKind::File | InputKind::Directory) => {}
             _ => inventory_changed = true,
         }
     }
     if inventory_changed
         || request.symbols.keys().any(|key| {
-            input_kind(key) != Some(InputKind::Function) && !old.symbols.contains_key(key)
+            input_kind(key, request.schema) != Some(InputKind::Function)
+                && !old.symbols.contains_key(key)
         })
     {
         return Some(InventoryChanged);
@@ -104,10 +118,10 @@ fn inventory_expansion(request: &Request, old: &Baseline) -> Option<ExpandReason
 }
 
 pub fn plan(request: Request) -> Result<Plan> {
-    if !matches!(request.schema, 1 | 2) || (request.schema == 1 && request.symbols.is_empty()) {
+    if !matches!(request.schema, 1..=3) || (request.schema == 1 && request.symbols.is_empty()) {
         return Err("invalid shadow request schema or empty symbol inventory".into());
     }
-    if request.schema == 2 {
+    if request.schema >= 2 {
         if request.shared.trim().is_empty()
             || request
                 .baseline
@@ -121,7 +135,7 @@ pub fn plan(request: Request) -> Result<Plan> {
             .iter()
             .chain(request.baseline.iter().flat_map(|old| old.symbols.iter()))
         {
-            if input_kind(key).is_none() {
+            if input_kind(key, request.schema).is_none() {
                 return Err("invalid typed input key in shadow request".into());
             }
             if fingerprint.trim().is_empty() {
@@ -139,7 +153,7 @@ pub fn plan(request: Request) -> Result<Plan> {
     };
     let mut result = Plan {
         expand: expansion.is_some(),
-        expand_reason: if request.schema == 2 { expansion } else { None },
+        expand_reason: if request.schema >= 2 { expansion } else { None },
         selected: Vec::new(),
         reasons: BTreeMap::new(),
     };

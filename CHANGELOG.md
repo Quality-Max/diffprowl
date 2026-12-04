@@ -19,6 +19,11 @@ consumers pin; see `build.json` in each release for the producing workflow run.
   unverifiable ancestry. Documented a treeless fetch that is enough for ancestry.
 - `--identities PATH` writes a private side file naming each case hash.
 - Report and E2E baseline schema 2. Schema 1 baselines give `baseline_schema_unsupported`.
+- Typed external inputs: `observe --external-inputs NAMES.json` with consumers declared
+  per name in a schema 2 scope. Planner request schema 3 adds the `external:` key kind
+  and the `removed_external_input` reason; schemas 1 and 2 are unchanged.
+- Schema 2 scopes accept glob consumer patterns resolved against the observed inventory
+  and reject unknown keys. E2E baseline schema 3.
 
 ## [0.2.0-rc.2]
 

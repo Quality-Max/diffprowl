@@ -470,13 +470,19 @@ changes that can affect previous tests, even when a function addition itself
 is harmless. To detect unobserved module removals, include the full module
 inventory independently of observed test dependencies.
 
-An expanded schema 2 result includes one `expand_reason` code in priority
+Schema 3 adds `external:<name>` for inputs outside the repository, such as a
+container image digest. A changed value selects its consumers. A removed external
+key expands with `removed_external_input`, and an added one with `inventory_changed`.
+Schema 1 and 2 requests are unchanged and reject `external:` keys.
+
+An expanded schema 2 or 3 result includes one `expand_reason` code in priority
 order: `no_baseline`, `shared_input_changed`, `removed_module`,
-`inventory_changed`, or `empty_baseline`. Successful bounded plans omit
+`removed_external_input`, `inventory_changed`, or `empty_baseline`. Successful bounded plans omit
 `expand_reason`. Callers must run the full current inventory on expansion,
 including tests absent from the baseline. They must check current test
 collection before using any bounded plan. The comparison adapter in
-`adapter/shadow.py` uses schema 1. The CI observer uses schema 2.
+`adapter/shadow.py` uses schema 1. The pytest CI observer uses schema 2 and the
+E2E observer uses schema 3.
 
 ### Large shadow plans
 
