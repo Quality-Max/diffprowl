@@ -1,4 +1,9 @@
-"""Observe a complete Playwright Test or Appium runner invocation from its Git root."""
+"""Observe a complete Playwright Test or Appium runner invocation from its Git root.
+
+Observation never decides whether or how the native command runs. Once a command
+follows ``--`` it is executed exactly once and its exit status is returned, whatever
+happens to the observer before or after it.
+"""
 
 import argparse
 import collections
@@ -10,10 +15,17 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from shadow import plan_shadow
+
+REPORT_SCHEMA = 2
+BASELINE_SCHEMA = 2
+# The engine creates this directory with a `pending` marker. Removing the marker
+# tells it the native command has been started, so it must never start it again.
+STATE_ENV = "DIFFPROWL_OBSERVER_STATE"
 
 
 def digest(value):
@@ -62,36 +74,63 @@ def identifier(value):
     return value
 
 
-def add_case(cases, key, group, outcome):
+def add_case(cases, key, case):
     node = digest(key)
     if node in cases:
         raise ObservationError("duplicate test identity")
-    cases[node] = (identifier(group), outcome)
+    identifier(case["group"])
+    cases[node] = case
+    return node
 
 
 def playwright(directory):
+    """Return cases, runner version and triage identities from the embedded reporter."""
     data = json.loads((directory / "playwright.json").read_bytes())
     if data["globalError"] is not False or data["status"] not in {"passed", "failed"}:
         raise ObservationError("incomplete Playwright run")
-    cases = {}
+    max_failures = data["maxFailures"]
+    if type(max_failures) is not int or max_failures < 0:
+        raise ObservationError("invalid Playwright configuration")
+    cases, identities = {}, {}
+    unexpected = set()
+    not_run = []
     for test in data["cases"]:
         attempts = test["attempts"]
         if not isinstance(attempts, list):
             raise ObservationError("invalid Playwright attempts")
-        if (
-            ((not attempts or "notRun" in attempts) and test["expected"] != "skipped")
-            or "interrupted" in attempts
-            or test["outcome"] not in {"expected", "unexpected", "skipped", "flaky"}
-        ):
+        if "interrupted" in attempts or test["outcome"] not in {"expected", "unexpected", "skipped", "flaky"}:
             raise ObservationError("incomplete Playwright case")
+        if not attempts and test["expected"] != "skipped":
+            # A test that never started: --max-failures, a lost worker or a crash.
+            raise ObservationError("Playwright case never started")
+        project = test["project"]
+        if not isinstance(project, str):
+            raise ObservationError("missing Playwright project")
         if test["outcome"] == "unexpected":
             outcome = "failed"
+            unexpected.add((project, test["group"]))
+        elif attempts and set(attempts) == {"notRun"} and test["expected"] != "skipped":
+            # The rest of a serial block after a failure: never a pass, never reusable.
+            outcome = "not_run"
         elif test["outcome"] == "expected" and test["expected"] == "passed" and attempts == ["passed"]:
             outcome = "passed"
         else:
             outcome = "non_reusable"
-        add_case(cases, identifier(test["id"]), test["group"], outcome)
-    return cases, identifier(data["version"])
+        node = add_case(cases, identifier(test["id"]), {"group": test["group"], "outcome": outcome})
+        identities[node] = {
+            "project": project,
+            "group": test["group"],
+            "title_path": test["titlePath"],
+            "line": test["line"],
+        }
+        if outcome == "not_run":
+            not_run.append((project, test["group"]))
+    if not_run and (data["status"] != "failed" or not set(not_run) <= unexpected):
+        # Only a failure earlier in the same file and project explains tests that did not run.
+        raise ObservationError("unexplained Playwright case that did not run")
+    if max_failures and sum(c["outcome"] == "failed" for c in cases.values()) >= max_failures:
+        raise ObservationError("Playwright stopped at --max-failures")
+    return cases, identifier(data["version"]), identities
 
 
 class JUnitTree(ET.TreeBuilder):
@@ -107,7 +146,7 @@ def junit(directory, reports):
     files = {p.relative_to(directory).as_posix() for p in directory.rglob("*.xml")}
     if files != set(reports):
         raise ObservationError("missing or unexpected JUnit report")
-    cases = {}
+    cases, identities = {}, {}
     for name in reports:
         root = ET.parse(directory / name, parser=ET.XMLParser(target=JUnitTree())).getroot()
         for element in root.iter():
@@ -143,10 +182,12 @@ def junit(directory, reports):
                     outcome = "non_reusable"
                 else:
                     outcome = "passed"
-                add_case(cases, [name, group, identifier(case.get("name"))], group, outcome)
+                title = identifier(case.get("name"))
+                node = add_case(cases, [name, group, title], {"group": group, "outcome": outcome})
+                identities[node] = {"group": group, "name": title, "report": name}
         if len(cases) - before != sum(1 for _ in root.iter("testcase")):
             raise ObservationError("unrecognized JUnit suite structure")
-    return cases, "junit"
+    return cases, "junit", identities
 
 
 def read_scope(path, runner):
@@ -175,29 +216,36 @@ def relative(name):
     return bool(path.parts and not path.is_absolute() and ".." not in path.parts and path.as_posix() == name)
 
 
-def read_baseline(path, commit):
+def read_baseline(path, commit, runner):
+    """Return (baseline, None) or (None, reason). Each reason names one distinct cause."""
     if path is None:
         return None, "no_baseline"
     try:
         old = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None, "unreadable_baseline"
+    if not isinstance(old, dict) or old.get("schema") != BASELINE_SCHEMA:
+        # Older collectors recorded different evidence. Never reinterpret it.
+        return None, "baseline_schema_unsupported"
+    try:
         ancestor = old["commit"]
         if len(ancestor) != len(commit) or any(c not in "0123456789abcdef" for c in ancestor):
             raise ValueError("invalid commit")
-        if (
-            old["schema"] == 1
-            and subprocess.run(
-                ["git", "merge-base", "--is-ancestor", ancestor, commit], stderr=subprocess.DEVNULL
-            ).returncode
-            == 0
-        ):
-            if (
-                isinstance(old["evidence"]["tests"], dict)
-                and old["evidence"]["tests"]
-                and isinstance(old["version"], str)
-            ):
-                return old, None
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
+        if not (isinstance(old["evidence"]["tests"], dict) and old["evidence"]["tests"]):
+            raise ValueError("empty evidence")
+        if not isinstance(old["version"], str) or old["runner"] != runner:
+            raise ValueError("other runner")
+    except (ValueError, TypeError, KeyError):
+        return None, "incompatible_baseline"
+    if subprocess.run(["git", "cat-file", "-e", f"{ancestor}^{{commit}}"], stderr=subprocess.DEVNULL).returncode:
+        # A shallow or single-branch clone that never fetched the baseline commit.
+        return None, "baseline_commit_unavailable"
+    status = subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, commit], stderr=subprocess.DEVNULL)
+    if status.returncode == 0:
+        return old, None
+    if status.returncode == 1 and git("rev-parse", "--is-shallow-repository").strip() == b"true":
+        # Grafts hide parents: in a shallow clone "not an ancestor" is not an answer.
+        return None, "baseline_ancestry_unverifiable"
     return None, "incompatible_baseline"
 
 
@@ -212,154 +260,299 @@ def write(path, value):
         return False
 
 
-def observe(args, command):
+def write_private(path, value):
+    """Create a new owner-only file. Never follows or replaces an existing path."""
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        return True
+    except OSError:
+        print("DiffProwl could not write the identities file", file=sys.stderr)
+        return False
+
+
+def prepare(args, command, state):
+    """Everything decided before the native run. Fills `state` as far as it gets."""
     output = args.output.resolve()
-    scope = read_scope(args.scope, args.runner)
     try:
         output.mkdir(parents=True, exist_ok=False, mode=0o700)
     except FileExistsError:
         raise ObservationError("use a new output directory") from None
+    state.output = output
+    state.scope = read_scope(args.scope, args.runner)
     engine_digest = hashlib.sha256(args.engine.read_bytes()).hexdigest()
 
     def current():
         try:
-            return snapshot(scope, engine_digest, args.runner, command, args.runtime_id)
+            return snapshot(state.scope, engine_digest, args.runner, command, args.runtime_id)
         except (OSError, subprocess.SubprocessError):
             return None, None, False
 
+    state.current = current
     started = time.monotonic()
-    state, commit, reusable = current()
-    old, reason = read_baseline(args.baseline, commit) if commit else (None, "unverified_inputs")
-    if not reusable:
-        reason = "unverified_inputs"
-    plan = {}
-    if not reason:
+    state.inputs, state.commit, state.reusable = current()
+    state.old, state.reason = (
+        read_baseline(args.baseline, state.commit, args.runner) if state.commit else (None, "unverified_inputs")
+    )
+    if not state.reusable:
+        state.reason = "unverified_inputs"
+    if not state.reason:
         try:
-            plan = plan_shadow(state, old["evidence"], output, args.engine, schema=2)
-            reason = plan.get("expand_reason") or plan.get("transport_fallback")
+            state.plan = plan_shadow(state.inputs, state.old["evidence"], output, args.engine, schema=2)
+            state.reason = state.plan.get("expand_reason") or state.plan.get("transport_fallback")
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-            reason = "planner_unavailable"
-    planning_seconds = time.monotonic() - started
-    planned_before_run = None if reason else plan["selected"]
-    cases = {}
-    version = None
-    receipt_problem = None
-    complete = False
-    with tempfile.TemporaryDirectory(prefix="diffprowl-results-") as directory:
-        env = dict(os.environ, DIFFPROWL_RESULTS_DIR=directory)
-        if args.runner == "playwright":
-            env["DIFFPROWL_PLAYWRIGHT_REPORTER"] = str(Path(__file__).with_name("playwright_reporter.cjs"))
-        started = time.monotonic()
-        code = subprocess.run(command, env=env).returncode
-        elapsed = time.monotonic() - started
-        try:
-            cases, version = (
-                playwright(Path(directory))
-                if args.runner == "playwright"
-                else junit(Path(directory), scope["junit_reports"])
-            )
-            outcomes = {outcome for _, outcome in cases.values()}
-            failure_codes = scope.get("failure_exit_codes", [1]) if args.runner == "appium" else [1]
-            complete = (
-                bool(cases)
-                and "error" not in outcomes
-                and ((code == 0 and "failed" not in outcomes) or (code in failure_codes and "failed" in outcomes))
-            )
-            if not complete:
-                receipt_problem = "runner status and observed outcomes do not establish completion"
-        except ObservationError as error:
-            receipt_problem = str(error)
-        except (ValueError, OSError, KeyError, TypeError, ET.ParseError):
-            receipt_problem = "unreadable or invalid runner report"
+            state.reason = "planner_unavailable"
+    state.planning_seconds = time.monotonic() - started
+    state.planned_before_run = None if state.reason else state.plan["selected"]
 
+
+def read_receipt(args, state, directory, code):
+    if directory is None:
+        raise ObservationError("no private results directory")
+    if args.runner == "playwright":
+        cases, version, identities = playwright(Path(directory))
+        failure_codes = [1]
+    else:
+        cases, version, identities = junit(Path(directory), state.scope["junit_reports"])
+        failure_codes = state.scope.get("failure_exit_codes", [1])
+    outcomes = {case["outcome"] for case in cases.values()}
+    complete = (
+        bool(cases)
+        and "error" not in outcomes
+        and ((code == 0 and "failed" not in outcomes) or (code in failure_codes and "failed" in outcomes))
+    )
+    if not complete:
+        raise ObservationError("runner status and observed outcomes do not establish completion")
+    if args.runner == "appium" and code and (not state.old or cases.keys() != state.old["evidence"]["tests"].keys()):
+        # JUnit XML from a failed lane can silently lose cases; the reporter's inventory cannot.
+        raise ObservationError("failing inventory could not be matched to a baseline")
+    return cases, version, identities
+
+
+def finish(args, state, directory, code, elapsed):
+    """Classify the native run. Returns nothing; every outcome goes to report.json."""
+    cases, version, identities = {}, None, {}
+    complete = False
+    receipt_problem = None
+    try:
+        cases, version, identities = read_receipt(args, state, directory, code)
+        complete = True
+    except ObservationError as error:
+        receipt_problem = str(error)
+    except FileNotFoundError:
+        receipt_problem = "runner report missing; is the DiffProwl reporter configured?"
+    except (ValueError, OSError, KeyError, TypeError, ET.ParseError):
+        receipt_problem = "unreadable or invalid runner report"
+
+    reason, reusable = state.reason, state.reusable
     groups = collections.defaultdict(list)
-    for name, consumers in scope["inputs"].items():
+    for name, consumers in state.scope["inputs"].items():
         for group in consumers:
             groups[group].append(f"file:{name}")
-    if code and (not old or cases.keys() != old["evidence"]["tests"].keys()):
-        complete = False
-        receipt_problem = receipt_problem or "failing inventory could not be matched to a baseline"
-    if current() != (state, commit, reusable):
+    if state.current() != (state.inputs, state.commit, state.reusable):
         reason, reusable = "inputs_changed_during_run", False
         complete = False
         receipt_problem = "source or input verification changed during execution"
-    elif groups.keys() - {group for group, _ in cases.values()}:
+    elif complete and groups.keys() - {case["group"] for case in cases.values()}:
         reason, reusable = "unknown_consumer", False
-    elif old and not reason:
-        if version != old["version"]:
+    elif complete and state.old and not reason:
+        if version != state.old["version"]:
             reason = "runner_version_changed"
-        elif cases.keys() != old["evidence"]["tests"].keys():
+        elif cases.keys() != state.old["evidence"]["tests"].keys():
             reason = "collection_changed"
     if not complete and reason != "inputs_changed_during_run":
         reason = "incomplete_run"
-    selected = sorted(cases if reason else plan["selected"])
-    failed = sorted(node for node, (_, status) in cases.items() if status in {"failed", "error"})
+    selected = sorted(cases if reason else state.plan["selected"])
+    failed = sorted(node for node, case in cases.items() if case["outcome"] in {"failed", "error"})
+    planned = state.planned_before_run
     reported = write(
-        output / "report.json",
-        {
-            "schema": 1,
-            "runner": args.runner,
-            "commit": commit,
-            "baseline_commit": old["commit"] if old else None,
-            "shadow_only": True,
-            "exit_code": code,
-            "complete": complete,
-            "expand_reason": reason,
-            "receipt_problem": receipt_problem,
-            "observed": len(cases),
-            "planned_before_run": planned_before_run,
-            "selected": selected,
-            "selected_by_group": dict(
-                collections.Counter(cases[node][0] if cases[node][0] in groups else "(unmapped)" for node in selected)
+        state.output / "report.json",
+        report(
+            args,
+            state,
+            exit_code=code,
+            complete=complete,
+            expand_reason=reason,
+            receipt_problem=receipt_problem,
+            observed=len(cases),
+            not_run=sum(case["outcome"] == "not_run" for case in cases.values()),
+            selected=selected,
+            selected_by_group=dict(
+                collections.Counter(
+                    cases[node]["group"] if cases[node]["group"] in groups else "(unmapped)" for node in selected
+                )
             ),
-            "failures": failed,
-            "omitted_failures": (
-                sorted(set(failed) - set(planned_before_run if planned_before_run is not None else selected))
-                if complete
-                else None
+            failures=failed,
+            omitted_failures=(
+                sorted(set(failed) - set(planned if planned is not None else selected)) if complete else None
             ),
-            "planning_seconds": planning_seconds,
-            "full_run_seconds": elapsed,
-        },
+            full_run_seconds=elapsed,
+        ),
     )
-    if reported and reusable and complete and code == 0:
+    if args.identities and identities:
+        write_private(args.identities, identities)
+    if reported and reusable and complete:
+        # Red runs keep their receipts: failed and not-run cases are recorded as not
+        # passed, so a later plan always selects them and never reuses them.
         tests = {
-            node: {"passed": status == "passed", "dependencies": sorted(groups[group])}
-            for node, (group, status) in cases.items()
+            node: {"passed": case["outcome"] == "passed", "dependencies": sorted(groups[case["group"]])}
+            for node, case in cases.items()
         }
         write(
-            output / "baseline.json",
-            {"schema": 1, "commit": commit, "version": version, "evidence": {**state, "tests": tests}},
+            state.output / "baseline.json",
+            {
+                "schema": BASELINE_SCHEMA,
+                "runner": args.runner,
+                "commit": state.commit,
+                "version": version,
+                "evidence": {**state.inputs, "tests": tests},
+            },
         )
-    print(f"DiffProwl {args.runner}: {len(selected)}/{len(cases)} planned; {reason or 'bounded plan'}", file=sys.stderr)
+    print(
+        f"DiffProwl {args.runner}: {len(selected)}/{len(cases)} planned; {reason or 'bounded plan'}",
+        file=sys.stderr,
+    )
+
+
+def report(args, state, **fields):
+    base = {
+        "schema": REPORT_SCHEMA,
+        "runner": getattr(args, "runner", None),
+        "commit": getattr(state, "commit", None),
+        "baseline_commit": state.old["commit"] if getattr(state, "old", None) else None,
+        "shadow_only": True,
+        "exit_code": None,
+        "complete": False,
+        "expand_reason": None,
+        "receipt_problem": None,
+        "pre_run_problem": getattr(state, "problem", None),
+        "observed": 0,
+        "not_run": 0,
+        "planned_before_run": getattr(state, "planned_before_run", None),
+        "selected": [],
+        "selected_by_group": {},
+        "failures": [],
+        "omitted_failures": None,
+        "planning_seconds": getattr(state, "planning_seconds", None),
+        "full_run_seconds": None,
+    }
+    return {**base, **fields}
+
+
+def unobserved(args, state, code, elapsed):
+    """The pre-run stage failed. Record that the native run happened, unclassified."""
+    print(f"DiffProwl: {state.problem}; the command ran without observation", file=sys.stderr)
+    if getattr(state, "output", None):
+        write(
+            state.output / "report.json",
+            report(args, state, exit_code=code, expand_reason="observer_unavailable", full_run_seconds=elapsed),
+        )
+
+
+def run_native(command, env):
+    """Start the command exactly once. Mirrors a POSIX shell for commands that cannot start."""
+    marker = os.environ.get(STATE_ENV)
+    if marker:
+        try:
+            os.unlink(Path(marker) / "pending")
+        except FileNotFoundError:
+            pass
+    started = time.monotonic()
+    try:
+        code = subprocess.run(command, env=env).returncode
+    except FileNotFoundError:
+        print("DiffProwl: the observed command was not found", file=sys.stderr)
+        code = 127
+    except OSError:
+        print("DiffProwl: the observed command could not be started", file=sys.stderr)
+        code = 126
+    elapsed = time.monotonic() - started
+    if marker:
+        try:
+            (Path(marker) / "exit").write_text(str(code))
+        except OSError:
+            pass
+    return code, elapsed
+
+
+def observe(args, command, problem=None):
+    state = types.SimpleNamespace(problem=problem, output=None, old=None, plan={})
+    if problem and getattr(args, "output", None):
+        try:
+            args.output.resolve().mkdir(parents=True, exist_ok=False, mode=0o700)
+            state.output = args.output.resolve()
+        except OSError:
+            pass
+    if not problem:
+        try:
+            prepare(args, command, state)
+        except ObservationError as error:
+            state.problem = str(error)
+        except Exception as error:  # noqa: BLE001 - the native run must still happen.
+            state.problem = f"observer setup failed ({type(error).__name__})"
+    env = {key: value for key, value in os.environ.items() if key != STATE_ENV}
+    runner = getattr(args, "runner", None)
+    try:
+        directory = tempfile.TemporaryDirectory(prefix="diffprowl-results-")
+    except OSError:
+        directory = None
+    try:
+        if directory is not None:
+            env["DIFFPROWL_RESULTS_DIR"] = directory.name
+        if runner == "playwright":
+            env["DIFFPROWL_PLAYWRIGHT_REPORTER"] = str(Path(__file__).with_name("playwright_reporter.cjs"))
+        code, elapsed = run_native(command, env)
+        try:
+            if state.problem:
+                unobserved(args, state, code, elapsed)
+            else:
+                finish(args, state, directory and directory.name, code, elapsed)
+        except Exception as error:  # noqa: BLE001 - never replace the native status.
+            print(f"DiffProwl observation failed after the run ({type(error).__name__})", file=sys.stderr)
+    finally:
+        if directory is not None:
+            directory.cleanup()
     return 128 - code if code < 0 else code
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description=__doc__, usage="diffprowl observe RUNNER [options] -- FULL_COMMAND ..."
-    )
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ObservationError("invalid observer options")
+
+
+def main(argv=None):
+    engine, *argv = sys.argv[1:] if argv is None else argv
+    separator = argv.index("--") if "--" in argv else len(argv)
+    command = argv[separator + 1 :]
+    parser = Parser(description=__doc__, usage="diffprowl observe RUNNER [options] -- FULL_COMMAND ...")
+    if not command:
+        print("diffprowl observe: supply the full runner command after --", file=sys.stderr)
+        return 2
     parser.add_argument("runner", choices=["playwright", "appium"])
     parser.add_argument("--scope", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--runtime-id", help="non-secret immutable identity of the external test environment")
-    engine, *argv = sys.argv[1:]
-    separator = argv.index("--") if "--" in argv else len(argv)
-    args = parser.parse_args(argv[:separator])
-    command = argv[separator + 1 :]
-    if not command:
-        parser.error("supply the full runner command after --")
+    parser.add_argument("--identities", type=Path, help="new owner-only file mapping case hashes to test names")
+    try:
+        args = parser.parse_args(argv[:separator])
+    except ObservationError as error:
+        # Keep what can be recovered so the report can still be placed.
+        options = argv[:separator]
+        output = next(
+            (
+                Path(value.split("=", 1)[1] if value.startswith("--output=") else options[index + 1])
+                for index, value in enumerate(options)
+                if value.startswith("--output=") or (value == "--output" and index + 1 < len(options))
+            ),
+            None,
+        )
+        runner = options[0] if options and options[0] in {"playwright", "appium"} else None
+        return observe(types.SimpleNamespace(runner=runner, output=output), command, str(error))
     args.engine = Path(engine).resolve()
     return observe(args, command)
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except ObservationError as error:
-        print(f"DiffProwl: {error}", file=sys.stderr)
-        sys.exit(2)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        print(f"DiffProwl observation unavailable ({type(error).__name__})", file=sys.stderr)
-        sys.exit(2)
+    sys.exit(main())

@@ -1,12 +1,14 @@
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from e2e import junit, playwright
+from e2e import ObservationError, junit, playwright
 
 ENGINE = Path(__file__).resolve().parents[1] / "target/debug/diffprowl"
 
@@ -65,13 +67,16 @@ sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
         self.git("add", ".")
         self.git("commit", "-qm", "fixture")
 
-    def observe(self, name, baseline=None, runtime="device-image-1", **env):
+    def observe(self, name, baseline=None, runtime="device-image-1", extra=(), cwd=None, **env):
         output = self.artifacts / name
         args = [ENGINE, "observe", "appium", "--scope", "scope.json", "--output", output, "--runtime-id", runtime]
         if baseline:
             args.extend(["--baseline", self.artifacts / baseline / "baseline.json"])
         result = subprocess.run(
-            [*args, "--", sys.executable, "run.py"], cwd=self.root, env={**os.environ, **env}, capture_output=True
+            [*args, *extra, "--", sys.executable, self.root / "run.py"],
+            cwd=cwd or self.root,
+            env={**os.environ, **env},
+            capture_output=True,
         )
         return result.returncode, json.loads((output / "report.json").read_text())
 
@@ -86,7 +91,51 @@ sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
         self.assertEqual(report["observed"], 2)
         self.assertEqual(report["failures"], report["selected"])
         self.assertEqual(report["omitted_failures"], [])
-        self.assertFalse((self.artifacts / "changed/baseline.json").exists())
+
+    def test_a_complete_red_run_keeps_receipts_that_are_never_reused(self):
+        self.observe("base")
+        (self.root / "one").write_text("broken")
+        self.commit()
+        code, red = self.observe("red", "base")
+        self.assertEqual((code, red["complete"]), (1, True))
+        evidence = json.loads((self.artifacts / "red/baseline.json").read_text())["evidence"]["tests"]
+        self.assertEqual({node: e["passed"] for node, e in evidence.items()}[red["failures"][0]], False)
+        self.assertEqual(sum(e["passed"] for e in evidence.values()), 1)
+        # Planned from the red baseline with no change: the failed receipt is selected again.
+        code, again = self.observe("again", "red")
+        self.assertEqual((code, again["expand_reason"]), (1, None))
+        self.assertEqual(again["planned_before_run"], red["failures"])
+        self.assertEqual(again["omitted_failures"], [])
+
+    def test_old_and_unreadable_baselines_name_their_cause(self):
+        self.observe("base")
+        baseline = self.artifacts / "base/baseline.json"
+        old = json.loads(baseline.read_text())
+        (self.artifacts / "old").mkdir()
+        (self.artifacts / "old/baseline.json").write_text(json.dumps({**old, "schema": 1}))
+        self.assertEqual(self.observe("from-old", "old")[1]["expand_reason"], "baseline_schema_unsupported")
+        self.assertEqual(self.observe("from-missing", "absent")[1]["expand_reason"], "unreadable_baseline")
+        (self.artifacts / "other").mkdir()
+        (self.artifacts / "other/baseline.json").write_text(json.dumps({**old, "runner": "playwright"}))
+        self.assertEqual(self.observe("from-other", "other")[1]["expand_reason"], "incompatible_baseline")
+
+    def test_identities_are_a_private_side_file_the_report_never_names(self):
+        identities = self.artifacts / "names.json"
+        self.artifacts.mkdir()
+        _, report = self.observe("base", extra=["--identities", identities])
+        self.assertEqual(stat.S_IMODE(identities.stat().st_mode), 0o600)
+        names = json.loads(identities.read_text())
+        self.assertCountEqual(names, report["selected"])
+        self.assertCountEqual(
+            [(n["group"], n["name"], n["report"]) for n in names.values()],
+            [("One", "screen", "tests.xml"), ("Two", "screen", "tests.xml")],
+        )
+        self.assertNotIn("names.json", (self.artifacts / "base/report.json").read_text())
+        # An existing path is never replaced or followed.
+        identities.write_text("kept")
+        code, report = self.observe("again", extra=["--identities", identities])
+        self.assertEqual((code, identities.read_text()), (0, "kept"))
+        self.assertTrue(report["complete"])
 
     def test_dirty_staged_shared_and_runtime_changes(self):
         self.observe("base")
@@ -140,6 +189,231 @@ sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
         self.assertEqual((code, report["complete"]), (3, False))
 
 
+class NeverBlocksTheNativeRun(unittest.TestCase):
+    """Every pre-run problem still runs the command once and returns its status."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.root = self.work / "app"
+        (self.root / "nested").mkdir(parents=True)
+        (self.root / "scope.json").write_text(json.dumps({"schema": 1, "inputs": {}, "junit_reports": ["t.xml"]}))
+        (self.root / "run.py").write_text(
+            "import os, pathlib, sys\n"
+            "with open(sys.argv[1], 'a') as marker:\n"
+            "    marker.write('ran\\n')\n"
+            "sys.exit(int(os.environ.get('EXIT', '7')))\n"
+        )
+        for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "fixture"]):
+            subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+                cwd=self.root,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+
+    def run_observer(self, options, cwd=None, env=None, engine=ENGINE):
+        marker = self.work / "ran"
+        marker.unlink(missing_ok=True)
+        result = subprocess.run(
+            [engine, "observe", *options, "--", sys.executable, self.root / "run.py", marker],
+            cwd=cwd or self.root,
+            env={**os.environ, **(env or {})},
+            capture_output=True,
+            text=True,
+        )
+        return result.returncode, marker.read_text() if marker.exists() else "", result.stderr
+
+    def test_each_pre_run_failure_runs_the_command_and_keeps_its_status(self):
+        output = self.work / "out"
+        (self.root / "bad.json").write_text("{}")
+        (self.work / "taken").mkdir()
+        for name, options, cwd, recorded in [
+            ("invalid scope", ["appium", "--scope", "bad.json"], None, "invalid scope"),
+            ("missing scope", ["appium", "--scope", "absent.json"], None, "observer setup failed (FileNotFoundError)"),
+            ("not the Git root", ["appium", "--scope", "../scope.json"], self.root / "nested", "Git root"),
+            ("unknown option", ["appium", "--scope", "scope.json", "--bogus"], None, "invalid observer options"),
+            ("unknown runner", ["cypress", "--scope", "scope.json"], None, "invalid observer options"),
+        ]:
+            with self.subTest(name):
+                shutil.rmtree(output, ignore_errors=True)
+                code, ran, _ = self.run_observer([*options, "--output", output], cwd=cwd)
+                self.assertEqual((code, ran), (7, "ran\n"))
+                report = json.loads((output / "report.json").read_text())
+                self.assertIn(recorded, report["pre_run_problem"])
+                self.assertEqual((report["exit_code"], report["complete"]), (7, False))
+                self.assertEqual(report["expand_reason"], "observer_unavailable")
+                self.assertIsNone(report["omitted_failures"])
+        # The report cannot be placed: the problem goes to stderr instead.
+        code, ran, stderr = self.run_observer(["appium", "--scope", "scope.json", "--output", self.work / "taken"])
+        self.assertEqual((code, ran), (7, "ran\n"))
+        self.assertIn("use a new output directory", stderr)
+        self.assertEqual(list((self.work / "taken").iterdir()), [])
+
+    def test_success_and_signals_pass_through_and_only_a_missing_command_exits_2(self):
+        code, ran, _ = self.run_observer(
+            ["appium", "--scope", "scope.json", "--output", self.work / "o"], env={"EXIT": "0"}
+        )
+        self.assertEqual((code, ran), (0, "ran\n"))
+        result = subprocess.run([ENGINE, "observe", "appium", "--scope", "scope.json", "--"], cwd=self.root)
+        self.assertEqual(result.returncode, 2)
+        result = subprocess.run(
+            [ENGINE, "observe", "appium", "--output", self.work / "n", "--", self.work / "absent"],
+            cwd=self.root,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 127)
+
+    def test_without_python3_the_engine_runs_the_command_itself(self):
+        bin_dir = self.work / "bin"
+        bin_dir.mkdir()
+        output = self.work / "no-python"
+        code, ran, stderr = self.run_observer(
+            ["appium", "--scope", "scope.json", "--output", output], env={"PATH": str(bin_dir)}
+        )
+        self.assertEqual((code, ran), (7, "ran\n"))
+        self.assertIn("observer unavailable", stderr)
+        report = json.loads((output / "report.json").read_text())
+        self.assertEqual((report["exit_code"], report["expand_reason"]), (7, "observer_unavailable"))
+
+    def test_an_adapter_that_dies_is_never_followed_by_a_second_run(self):
+        bin_dir = self.work / "bin"
+        bin_dir.mkdir()
+        python = bin_dir / "python3"
+        for behaviour, expected_code, expected_runs in [
+            # Crashed before starting the command: the engine starts it once.
+            ("exit 1", 7, "ran\n"),
+            # Started the command (marker removed) and died: never start it again.
+            ('rm "$DIFFPROWL_OBSERVER_STATE/pending"; exit 9', 9, ""),
+        ]:
+            with self.subTest(behaviour):
+                python.write_text(f"#!/bin/sh\n{behaviour}\n")
+                python.chmod(0o755)
+                code, ran, _ = self.run_observer(
+                    ["appium", "--output", self.work / f"o{expected_code}"], env={"PATH": f"{bin_dir}:/usr/bin:/bin"}
+                )
+                self.assertEqual((code, ran), (expected_code, expected_runs))
+
+
+@unittest.skipUnless(shutil.which("node"), "requires node")
+class ReporterCannotBreakTheRunner(unittest.TestCase):
+    REPORTER = Path(__file__).with_name("playwright_reporter.cjs")
+    DRIVER = """
+const Reporter = require(process.argv[1]);
+const test = {id: 'a', parent: {project: () => ({name: 'p'})}, location: {file: process.cwd() + '/a.spec.ts', line: 3},
+  titlePath: () => ['', 'p', 'a.spec.ts', 'works'], outcome: () => 'expected', expectedStatus: 'passed',
+  results: [{workerIndex: 0, status: 'passed'}]};
+const reporter = new Reporter();
+if (reporter.printsToStdio() !== false) throw new Error('claims stdio');
+reporter.onBegin({version: '1.64.1', maxFailures: 0}, {allTests: () => [test]});
+reporter.onError(new Error('x'));
+reporter.onEnd({status: 'passed'});
+reporter.onBegin(null, null);
+reporter.onEnd({status: 'passed'});
+console.log('runner continued');
+"""
+
+    def drive(self, results):
+        env = {k: v for k, v in os.environ.items() if k != "DIFFPROWL_RESULTS_DIR"}
+        if results is not None:
+            env["DIFFPROWL_RESULTS_DIR"] = str(results)
+        return subprocess.run(
+            ["node", "-e", self.DRIVER, str(self.REPORTER)],
+            env=env,
+            capture_output=True,
+            text=True,
+            cwd=tempfile.gettempdir(),
+        )
+
+    def test_unset_existing_and_unwritable_results_never_throw(self):
+        with tempfile.TemporaryDirectory() as work:
+            existing = Path(work) / "existing"
+            existing.mkdir()
+            (existing / "playwright.json").write_text("first")
+            not_a_directory = Path(work) / "file"
+            not_a_directory.write_text("")
+            for results in (None, existing, not_a_directory, Path(work) / "absent"):
+                with self.subTest(str(results)):
+                    result = self.drive(results)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("runner continued", result.stdout)
+            self.assertEqual((existing / "playwright.json").read_text(), "first")
+
+
+class ShallowCheckouts(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        source = self.work / "source"
+        source.mkdir()
+        scope = {"schema": 1, "inputs": {"run.py": ["C"]}, "junit_reports": ["t.xml"]}
+        (source / "scope.json").write_text(json.dumps(scope))
+        (source / "run.py").write_text(
+            "import os, pathlib\n"
+            "pathlib.Path(os.environ['DIFFPROWL_RESULTS_DIR'], 't.xml').write_text("
+            '\'<testsuite><testcase classname="C" name="t"/></testsuite>\')\n'
+        )
+        self.git(source, "init", "-q")
+        self.git(source, "add", ".")
+        self.git(source, "commit", "-qm", "base")
+        # The middle commit has its own tree; the head returns to the base tree, so only
+        # ancestry can stand between the baseline and a bounded plan.
+        (source / "middle").write_text("only in the middle commit")
+        self.git(source, "add", "middle")
+        self.git(source, "commit", "-qm", "middle")
+        self.git(source, "rm", "-q", "middle")
+        self.git(source, "commit", "-qm", "head")
+        self.git(source, "config", "uploadpack.allowFilter", "true")
+        self.git(source, "config", "uploadpack.allowAnySHA1InWant", "true")
+        self.source = source
+        self.base = subprocess.check_output(["git", "rev-parse", "HEAD~2"], cwd=source, text=True).strip()
+        # A full observation at the older commit supplies the baseline.
+        self.git(source, "checkout", "-q", self.base)
+        self.observe(source, "base")
+        self.git(source, "checkout", "-q", "-")
+
+    @staticmethod
+    def git(cwd, *args):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+            cwd=cwd,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def observe(self, cwd, name, baseline=None):
+        args = [ENGINE, "observe", "appium", "--scope", "scope.json", "--output", self.work / name, "--runtime-id", "r"]
+        if baseline:
+            args += ["--baseline", self.work / baseline / "baseline.json"]
+        subprocess.run([*args, "--", sys.executable, "run.py"], cwd=cwd, check=True, capture_output=True)
+        return json.loads((self.work / name / "report.json").read_text())
+
+    def test_depth_one_names_the_missing_commit_and_a_treeless_fetch_restores_ancestry(self):
+        clone = self.work / "clone"
+        self.git(self.work, "clone", "-q", "--depth", "1", f"file://{self.source}", clone)
+        self.assertEqual(self.observe(clone, "shallow", "base")["expand_reason"], "baseline_commit_unavailable")
+        self.git(clone, "fetch", "-q", "--filter=tree:0", "--unshallow", "origin")
+        # Ancestry needs commit objects only: the old trees are not fetched, and nothing is fetched lazily.
+        self.git(clone, "remote", "set-url", "origin", f"file://{self.work}/gone")
+        offline = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+        middle = subprocess.check_output(["git", "rev-parse", "HEAD~1"], cwd=clone, env=offline, text=True).strip()
+        commit = subprocess.check_output(["git", "cat-file", "-p", middle], cwd=clone, env=offline, text=True)
+        old_tree = commit.split()[1]
+        absent = subprocess.run(["git", "cat-file", "-e", old_tree], cwd=clone, env=offline, stderr=subprocess.DEVNULL)
+        self.assertNotEqual(absent.returncode, 0)
+        report = self.observe(clone, "treeless", "base")
+        self.assertEqual((report["expand_reason"], report["baseline_commit"]), (None, self.base))
+
+    def test_a_present_commit_beyond_the_shallow_boundary_is_unverifiable_not_incompatible(self):
+        clone = self.work / "cut"
+        self.git(self.work, "clone", "-q", "--depth", "1", f"file://{self.source}", clone)
+        self.git(clone, "fetch", "-q", "--depth", "1", "origin", self.base)
+        self.assertEqual(self.observe(clone, "cut-off", "base")["expand_reason"], "baseline_ancestry_unverifiable")
+
+
 class NativeReceipts(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -151,8 +425,8 @@ class NativeReceipts(unittest.TestCase):
         case = '<testcase classname="Mobile" name="launch">{}</testcase>'
         for marker in ("<skipped/>", "<flakyFailure/>", "<rerunFailure/>"):
             path.write_text("<testsuite>" + case.format(marker) + "</testsuite>")
-            cases, _ = junit(self.root, ["first.xml"])
-            self.assertEqual(list(cases.values()), [("Mobile", "non_reusable")])
+            cases, _, _ = junit(self.root, ["first.xml"])
+            self.assertEqual(list(cases.values()), [{"group": "Mobile", "outcome": "non_reusable"}])
         with self.assertRaises(ValueError):
             junit(self.root, ["first.xml", "second.xml"])
         for body in (case.format("") * 2, "<error/>", '<testsuite tests="1"/>'):
@@ -166,48 +440,89 @@ class NativeReceipts(unittest.TestCase):
                 '<testsuites xmlns="urn:junit" tests="1"><testsuite name="Device" tests="1">'
                 '<testcase name="launch"/></testsuite></testsuites>'
             )
-        cases, _ = junit(self.root, ["one.xml", "two.xml"])
-        self.assertEqual(list(cases.values()), [("Device", "passed")] * 2)
+        cases, _, _ = junit(self.root, ["one.xml", "two.xml"])
+        self.assertEqual(list(cases.values()), [{"group": "Device", "outcome": "passed"}] * 2)
+
+    @staticmethod
+    def playwright_case(
+        case_id, expected="passed", attempts=("passed",), outcome="expected", project="p", group="a.spec.ts"
+    ):
+        return {
+            "id": case_id,
+            "project": project,
+            "group": group,
+            "titlePath": ["block", case_id],
+            "line": 1,
+            "expected": expected,
+            "attempts": list(attempts),
+            "outcome": outcome,
+        }
+
+    def receipt(self, cases, status="passed", max_failures=0):
+        (self.root / "playwright.json").write_text(
+            json.dumps(
+                {
+                    "version": "1.64.1",
+                    "status": status,
+                    "globalError": False,
+                    "maxFailures": max_failures,
+                    "cases": cases,
+                }
+            )
+        )
+        return playwright(self.root)
 
     def test_playwright_project_repeats_retries_and_global_errors(self):
-        doc = {
-            "version": "1.65",
-            "status": "passed",
-            "globalError": False,
-            "cases": [
-                {
-                    "id": "project-one-0",
-                    "group": "a.spec.ts",
-                    "expected": "passed",
-                    "attempts": ["passed"],
-                    "outcome": "expected",
-                },
-                {
-                    "id": "project-one-1",
-                    "group": "a.spec.ts",
-                    "expected": "passed",
-                    "attempts": ["failed", "passed"],
-                    "outcome": "flaky",
-                },
-                {
-                    "id": "project-two-0",
-                    "group": "a.spec.ts",
-                    "expected": "failed",
-                    "attempts": ["failed"],
-                    "outcome": "expected",
-                },
-            ],
-        }
-        path = self.root / "playwright.json"
-        path.write_text(json.dumps(doc))
-        cases, _ = playwright(self.root)
-        self.assertCountEqual([v[1] for v in cases.values()], ["passed", "non_reusable", "non_reusable"])
-        doc["globalError"] = True
-        path.write_text(json.dumps(doc))
+        case = self.playwright_case
+        cases = [
+            case("project-one-0"),
+            case("project-one-1", attempts=["failed", "passed"], outcome="flaky"),
+            case("project-two-0", expected="failed", attempts=["failed"]),
+        ]
+        found, version, identities = self.receipt(cases)
+        self.assertCountEqual([v["outcome"] for v in found.values()], ["passed", "non_reusable", "non_reusable"])
+        self.assertEqual(version, "1.64.1")
+        self.assertCountEqual(
+            [i["title_path"][-1] for i in identities.values()], ["project-one-0", "project-one-1", "project-two-0"]
+        )
+        (self.root / "playwright.json").write_text(
+            json.dumps({"version": "1", "status": "passed", "globalError": True, "maxFailures": 0, "cases": cases})
+        )
         with self.assertRaises(ValueError):
             playwright(self.root)
-        doc["globalError"] = False
-        doc["cases"][0]["attempts"] = ["notRun"]
-        path.write_text(json.dumps(doc))
-        with self.assertRaises(ValueError):
-            playwright(self.root)
+
+    def test_the_rest_of_a_failed_serial_block_is_not_run_and_the_run_stays_complete(self):
+        # Shape observed from Playwright 1.64.1 and 1.65.1 with retries: 1 (README of this test).
+        case = self.playwright_case
+        serial = [
+            case("one", attempts=["passed", "passed"]),
+            case("two", attempts=["failed", "failed"], outcome="unexpected"),
+            case("three", attempts=["notRun", "notRun"], outcome="skipped"),
+            case("four", attempts=["notRun", "notRun"], outcome="skipped"),
+        ]
+        found, _, _ = self.receipt([*serial, case("other", group="b.spec.ts")], status="failed")
+        self.assertEqual(
+            sorted(v["outcome"] for v in found.values()), ["failed", "non_reusable", "not_run", "not_run", "passed"]
+        )
+        # Not explained by a failure in the same file and project: the observation is invalid.
+        for cases, status in [
+            (serial[2:], "failed"),
+            ([*serial[:2], case("three", attempts=["notRun"], outcome="skipped", project="q")], "failed"),
+            ([case("three", attempts=["notRun"], outcome="skipped")], "passed"),
+        ]:
+            with self.subTest(cases=[c["id"] for c in cases], status=status):
+                with self.assertRaises(ObservationError):
+                    self.receipt(cases, status=status)
+
+    def test_never_started_cases_and_max_failures_invalidate_the_run(self):
+        case = self.playwright_case
+        failed = case("two", attempts=["failed"], outcome="unexpected")
+        with self.assertRaises(ObservationError):
+            self.receipt([failed, case("later", attempts=[], outcome="skipped")], status="failed")
+        with self.assertRaises(ObservationError):
+            self.receipt([failed, case("other", group="b.spec.ts")], status="failed", max_failures=1)
+        found, _, _ = self.receipt([failed, case("other", group="b.spec.ts")], status="failed", max_failures=5)
+        self.assertEqual(len(found), 2)
+        # A declared skip has no attempts and is never reusable.
+        found, _, _ = self.receipt([case("skip", expected="skipped", attempts=[], outcome="skipped")])
+        self.assertEqual([v["outcome"] for v in found.values()], ["non_reusable"])

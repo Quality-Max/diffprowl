@@ -8,6 +8,17 @@ consumers pin; see `build.json` in each release for the producing workflow run.
 - Renamed Panthera to DiffProwl. New builds use the `diffprowl` binary and asset names.
   The pytest plugins accept both `--diffprowl-*` and legacy `--panthera-*` options.
 - Licensed the project source code under Apache-2.0.
+- `observe` always runs the command after `--` exactly once and returns its status.
+  Pre-run problems are recorded in `report.json`. Without `python3` the binary runs
+  the command itself. Exit 2 now means only a missing command.
+- The Playwright reporter cannot throw into the runner and no longer suppresses
+  Playwright's default terminal output when every configured reporter is silent.
+- A failed `describe.serial` block no longer invalidates the observation. Complete red
+  runs report omitted failures and keep a baseline whose failed receipts are never reused.
+- Distinct reasons for a baseline commit missing from a shallow clone and for
+  unverifiable ancestry. Documented a treeless fetch that is enough for ancestry.
+- `--identities PATH` writes a private side file naming each case hash.
+- Report and E2E baseline schema 2. Schema 1 baselines give `baseline_schema_unsupported`.
 
 ## [0.2.0-rc.2]
 
