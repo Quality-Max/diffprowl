@@ -83,7 +83,8 @@ class FakePlaywrightRepository(unittest.TestCase):
 
     def selected_groups(self, name, *args, **kwargs):
         identities = self.work / f"{name}.names.json"
-        report = self.observe(name, *args, args=["--identities", identities], **kwargs)
+        extra = [*kwargs.pop("args", ()), "--identities", identities]
+        report = self.observe(name, *args, args=extra, **kwargs)
         return report, sorted({json.loads(identities.read_text())[n]["group"] for n in report["selected"]})
 
 
@@ -137,7 +138,7 @@ class ExternalInputs(FakePlaywrightRepository):
         self.assertFalse((self.work / "base/baseline.json").exists())
 
     def test_a_newer_scope_key_is_rejected_and_the_run_still_happens(self):
-        self.commit({"scope.json": json.dumps({**self.SCOPE, "volatile": {"tags": ["@clock"]}})})
+        self.commit({"scope.json": json.dumps({**self.SCOPE, "candidate": {"groups": ["tests/a-*.spec.ts"]}})})
         report = self.observe("future", external=self.STACK)
         self.assertEqual((report["_code"], report["pre_run_problem"]), (0, "unknown scope key"))
 
@@ -485,6 +486,43 @@ class NarrowedInvocations(FakePlaywrightRepository):
         self.assertIsNotNone(report["planned_before_run"])
 
 
+class VolatileAndExpiringEvidence(FakePlaywrightRepository):
+    FILES = {
+        "tests/a.spec.ts": "test('closes the day', { tag: '@clock' }\ntest('opens'\n",
+        "tests/weekday.spec.ts": "test('runs the batch'\n",
+        "tests/b.spec.ts": "test('three'\n",
+    }
+    SCOPE = {
+        "schema": 2,
+        "inputs": {},
+        "volatile": {"tags": ["@clock"], "groups": ["tests/weekday.spec.ts"]},
+        "max_evidence_age_hours": 48,
+    }
+    T0 = 1_796_400_000
+
+    def at(self, seconds):
+        return ["--observation-time", str(self.T0 + seconds)]
+
+    def test_volatile_cases_are_always_selected_with_their_own_reason(self):
+        self.observe("base", args=self.at(0))
+        report, groups = self.selected_groups("same", "base", args=self.at(3600))
+        self.assertEqual((report["expand_reason"], report["selected_by_reason"]), (None, {"volatile": 4}))
+        self.assertEqual(groups, ["tests/a.spec.ts", "tests/weekday.spec.ts"])
+        names = json.loads((self.work / "same.names.json").read_text())
+        self.assertNotIn("opens", {names[n]["title_path"][-1] for n in report["selected"]})
+
+    def test_evidence_past_the_maximum_age_is_selected(self):
+        self.observe("base", args=self.at(0))
+        self.assertEqual(self.observe("day", "base", args=self.at(24 * 3600))["expand_reason"], None)
+        for name, offset in [("stale", 49 * 3600), ("earlier", -60)]:
+            with self.subTest(name):
+                report = self.observe(name, "base", args=self.at(offset))
+                self.assertEqual((report["expand_reason"], len(report["selected"])), ("evidence_expired", 8))
+        baseline = json.loads((self.work / "base/baseline.json").read_text())
+        self.assertEqual(baseline["evidence"]["observed_at"], self.T0)
+        self.assertEqual(json.loads((self.work / "day/report.json").read_text())["observed_at"], self.T0 + 86400)
+
+
 class NeverBlocksTheNativeRun(unittest.TestCase):
     """Every pre-run problem still runs the command once and returns its status."""
 
@@ -723,7 +761,9 @@ class NativeReceipts(unittest.TestCase):
         for marker in ("<skipped/>", "<flakyFailure/>", "<rerunFailure/>"):
             path.write_text("<testsuite>" + case.format(marker) + "</testsuite>")
             cases, *_ = junit(self.root, ["first.xml"])
-            self.assertEqual(list(cases.values()), [{"group": "Mobile", "outcome": "non_reusable", "project": None}])
+            self.assertEqual(
+                list(cases.values()), [{"group": "Mobile", "outcome": "non_reusable", "project": None, "tags": []}]
+            )
         with self.assertRaises(ValueError):
             junit(self.root, ["first.xml", "second.xml"])
         for body in (case.format("") * 2, "<error/>", '<testsuite tests="1"/>'):
@@ -738,7 +778,9 @@ class NativeReceipts(unittest.TestCase):
                 '<testcase name="launch"/></testsuite></testsuites>'
             )
         cases, *_ = junit(self.root, ["one.xml", "two.xml"])
-        self.assertEqual(list(cases.values()), [{"group": "Device", "outcome": "passed", "project": None}] * 2)
+        self.assertEqual(
+            list(cases.values()), [{"group": "Device", "outcome": "passed", "project": None, "tags": []}] * 2
+        )
 
     @staticmethod
     def playwright_case(
@@ -750,6 +792,7 @@ class NativeReceipts(unittest.TestCase):
             "group": group,
             "titlePath": ["block", case_id],
             "line": 1,
+            "tags": [],
             "expected": expected,
             "attempts": list(attempts),
             "outcome": outcome,

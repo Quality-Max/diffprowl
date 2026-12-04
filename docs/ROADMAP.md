@@ -132,6 +132,17 @@ Audit selection with independent full executions and retain exact failing node I
 without captured sensitive output. Rehearse an omitted-failure alert and restore
 full execution automatically. Rollback must not depend on DiffProwl being healthy.
 
+Before an E2E suite skips anything:
+
+- Playwright 1.64 accepts `--test-list`, so a plan can be applied through the
+  runner's own mechanism rather than a generated grep. The list must come from the
+  same collected inventory the plan was made for (`playwright test --list`).
+- Observation alone cannot show that a subset passes on a shared stack. Cases that
+  share one database and queue can pass in the full order and fail alone, or the
+  reverse. An E2E lane first needs repeated selected-then-full comparisons, each on
+  freshly reset stack state, with the selected run's own outcomes compared with the
+  full run's.
+
 Storage work: byte-bounded request batching, scalable baseline artifacts, retention,
 checksums and provenance. Do not widen baseline trust across forks or applications.
 Concurrent writers need atomic publication and compatible source revisions.

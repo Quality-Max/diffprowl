@@ -28,6 +28,7 @@ def main(argv):
         lines = [line for line in spec.read_text().splitlines() if line.startswith("test('")]
         # `{date}` stands in for a date computed at collection time.
         titles = [line.split("'")[1].replace("{date}", os.environ.get("FAKE_DATE", "2027-03-28")) for line in lines]
+        tags = {t: re.findall(r"tag: '(@[\w-]+)'", line) for t, line in zip(titles, lines)}
         titles = [title for title in titles if grep is None or grep.search(title)]
         for project in projects:
             for title in titles:
@@ -39,6 +40,7 @@ def main(argv):
                         "group": group,
                         "titlePath": [title],
                         "line": 1,
+                        "tags": tags.get(title, []),
                         "expected": "passed",
                         "attempts": ["failed"] if failed else ["passed"],
                         "outcome": "unexpected" if failed else "expected",

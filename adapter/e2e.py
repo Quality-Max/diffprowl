@@ -24,9 +24,12 @@ from js_closure import Graph
 from shadow import plan_shadow
 
 REPORT_SCHEMA = 2
-BASELINE_SCHEMA = 6
+BASELINE_SCHEMA = 7
 PLANNER_SCHEMA = 3
-SCOPE_KEYS = {"schema", "inputs", "external", "inert", "environment", "junit_reports", "failure_exit_codes"}
+SCOPE_KEYS = {
+    "schema", "inputs", "external", "inert", "environment", "volatile", "max_evidence_age_hours",
+    "junit_reports", "failure_exit_codes",
+}  # fmt: skip
 ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 # `playwright test` options, Playwright 1.64. Selection options only choose which
 # collected cases run; every other known option can change how they behave.
@@ -271,6 +274,13 @@ def resolve(patterns, groups):
     return dependencies, unmatched
 
 
+def is_volatile(scope, case):
+    volatile = scope.get("volatile", {})
+    return bool(set(case["tags"]) & set(volatile.get("tags", []))) or any(
+        glob(pattern).match(case["group"]) for pattern in volatile.get("groups", [])
+    )
+
+
 def resolve_unmatched(patterns, groups):
     """The consumer patterns (as written) that match none of `groups`."""
     compiled = [(text, glob(text)) for text in patterns]
@@ -380,7 +390,14 @@ def playwright(directory):
             outcome = "passed"
         else:
             outcome = "non_reusable"
-        node = add_case(cases, identifier(test["id"]), {"group": test["group"], "outcome": outcome, "project": project})
+        tags = test["tags"]
+        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            raise ObservationError("invalid Playwright tags")
+        node = add_case(
+            cases,
+            identifier(test["id"]),
+            {"group": test["group"], "outcome": outcome, "project": project, "tags": sorted(tags)},
+        )
         identities[node] = {
             "project": project,
             "group": test["group"],
@@ -452,7 +469,9 @@ def junit(directory, reports):
                 else:
                     outcome = "passed"
                 title = identifier(case.get("name"))
-                node = add_case(cases, [name, group, title], {"group": group, "outcome": outcome, "project": None})
+                node = add_case(
+                    cases, [name, group, title], {"group": group, "outcome": outcome, "project": None, "tags": []}
+                )
                 identities[node] = {"group": group, "name": title, "report": name}
         if len(cases) - before != sum(1 for _ in root.iter("testcase")):
             raise ObservationError("unrecognized JUnit suite structure")
@@ -480,6 +499,19 @@ def read_scope(path, runner):
         for n, kind in environment.items()
     ):
         raise ObservationError("invalid environment declarations")
+    volatile = scope.get("volatile", {})
+    if (
+        not isinstance(volatile, dict)
+        or volatile.keys() - {"groups", "tags"}
+        or not all(
+            isinstance(values, list) and all(isinstance(v, str) and v.strip() for v in values)
+            for values in volatile.values()
+        )
+    ):
+        raise ObservationError("invalid volatile selector")
+    age = scope.get("max_evidence_age_hours")
+    if age is not None and (type(age) not in {int, float} or not 0 < age <= 24 * 366):
+        raise ObservationError("invalid maximum evidence age")
     inert = scope.get("inert", [])
     if not isinstance(inert, list) or not all(
         isinstance(p, str) and p.strip() and not p.startswith("/") for p in inert
@@ -521,6 +553,8 @@ def read_baseline(path, commit, runner):
             raise ValueError("empty evidence")
         if not isinstance(old["cases"], dict) or not isinstance(old["unresolved"], list):
             raise ValueError("missing case metadata")
+        if type(old["evidence"].get("observed_at")) is not int:
+            raise ValueError("missing observation time")
         if not isinstance(old["components"], dict) or not isinstance(old["shared_files"], dict):
             raise ValueError("missing case metadata")
         if not isinstance(old["version"], str) or old["runner"] != runner:
@@ -584,6 +618,7 @@ def prepare(args, command, state):
     }
     state.engine_digest = hashlib.sha256(args.engine.read_bytes()).hexdigest()
     state.runner, state.command, state.runtime = args.runner, command, args.runtime_id
+    state.observed_at = args.observation_time if args.observation_time is not None else int(time.time())
     state.behaviour, narrowed_by_argv = classify_command(args.runner, command)
     declared_environment = state.scope.get("environment", {})
     state.environment = sorted(
@@ -687,17 +722,24 @@ def finish(args, state, directory, code, elapsed):
         reason = problems[0] if problems else None
         if not reason:
             try:
-                plan = plan_shadow(inputs, state.old["evidence"], state.output, args.engine, schema=PLANNER_SCHEMA)
+                request = {**inputs, "observed_at": state.observed_at}
+                if state.scope.get("max_evidence_age_hours") is not None:
+                    request["max_evidence_age"] = int(state.scope["max_evidence_age_hours"] * 3600)
+                plan = plan_shadow(request, state.old["evidence"], state.output, args.engine, schema=PLANNER_SCHEMA)
                 reason = plan.get("expand_reason") or plan.get("transport_fallback")
             except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
                 reason = "planner_unavailable"
         if not reason:
             old_cases = state.old["cases"]
             new = sorted(cases.keys() - old_cases.keys())
-            # The bounded decision: planned baseline cases that ran, and every new case.
-            planned = sorted((set(plan["selected"]) & cases.keys()) | set(new))
+            # Volatile cases depend on the clock or other uncontrolled state: never reused.
+            volatile = sorted(node for node, case in cases.items() if is_volatile(state.scope, case))
+            # The bounded decision: planned baseline cases that ran, new and volatile cases.
+            planned = sorted((set(plan["selected"]) & cases.keys()) | set(new) | set(volatile))
             for node in new:
                 plan["reasons"][node] = "new case"
+            for node in volatile:
+                plan["reasons"][node] = "volatile"
             if version != state.old["version"]:
                 reason = "runner_version_changed"
             elif not state.narrowed and unexplained_removals(state.old, cases, inputs):
@@ -712,7 +754,9 @@ def finish(args, state, directory, code, elapsed):
         old_unresolved = set(state.old["unresolved"])
         old_cases = state.old["cases"]
         by_reason = collections.Counter(
-            "new_case"
+            "volatile"
+            if plan["reasons"][node] == "volatile"
+            else "new_case"
             if plan["reasons"][node] == "new case"
             else "input_changed"
             if plan["reasons"][node] == "tracked input changed"
@@ -774,11 +818,13 @@ def finish(args, state, directory, code, elapsed):
                 "runner": args.runner,
                 "commit": state.commit,
                 "version": version,
-                "cases": {node: {"group": c["group"], "project": c["project"]} for node, c in cases.items()},
+                "cases": {
+                    node: {"group": c["group"], "project": c["project"], "tags": c["tags"]} for node, c in cases.items()
+                },
                 "unresolved": sorted(unresolved),
                 "components": derived.components,
                 "shared_files": derived.shared_files,
-                "evidence": {**inputs, "tests": tests},
+                "evidence": {**inputs, "observed_at": state.observed_at, "tests": tests},
             },
         )
     print(
@@ -813,6 +859,7 @@ def report(args, state, **fields):
         "narrowed": [],
         "new_cases": None,
         "shared_changes": None,
+        "observed_at": getattr(state, "observed_at", None),
         "selected_by_reason": {},
         "planning_seconds": getattr(state, "planning_seconds", None),
         "full_run_seconds": None,
@@ -916,6 +963,11 @@ def main(argv=None):
     parser.add_argument("--runtime-id", help="non-secret immutable identity of the external test environment")
     parser.add_argument(
         "--external-inputs", type=Path, help="JSON object of input names and versions outside the repository"
+    )
+    parser.add_argument(
+        "--observation-time",
+        type=int,
+        help="Unix time of this observation (default: now); recorded in the baseline and compared with its maximum age",
     )
     parser.add_argument("--identities", type=Path, help="new owner-only file mapping case hashes to test names")
     try:

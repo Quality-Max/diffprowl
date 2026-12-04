@@ -201,6 +201,25 @@ collection time. Any other missing case expands with `collection_changed`.
 `platform`, `engine`, `files`, `external`, or `environment`) and up to 50 changed
 shared file paths.
 
+### Clock-dependent cases and evidence age
+
+Some defects appear only on one weekday, around midnight in the product's zone, or
+on a daylight-saving switch day. List the cases that depend on the clock or other
+uncontrolled state as `volatile`, by Playwright tag or by spec glob:
+
+```json
+"volatile": {"tags": ["@clock"], "groups": ["tests/scheduling-*.spec.ts"]},
+"max_evidence_age_hours": 36
+```
+
+Volatile cases are selected by every plan with reason `volatile`. The reporter
+exports each case's tags. With `max_evidence_age_hours`, a baseline older than the
+limit expands with `evidence_expired`. The observation time is recorded in
+`baseline.json` and passed to the planner explicitly, so the same inputs always
+give the same plan. Pass `--observation-time UNIX_SECONDS` to fix it, for example
+to the CI run's start time; it defaults to the current time. A baseline observed
+after the current observation also counts as expired.
+
 ### Inputs outside the repository
 
 A system under test that runs from container images, or any other input outside
@@ -333,8 +352,18 @@ expand the plan. An incomplete report has `complete: false` and
 `omitted_failures: null`. Check these fields independently of the native exit
 status. The normal CI gate still receives the runner's status. Selection counts
 measure cases. The timing fields record planning and full-suite execution separately.
-This is report schema 2 and baseline schema 6. An older baseline is not
+This is report schema 2 and baseline schema 7. An older baseline is not
 reinterpreted; it gives `baseline_schema_unsupported`. Plans use planner schema 3.
+
+## Running the example sequence
+
+`adapter/test_playwright_live.py` runs [a synthetic Compose-stack suite](../examples/e2e/stack/)
+with four projects through a fixed sequence planned from one full baseline: no
+change, a docs-only commit, a spec edit, a helper edit compared with Playwright's
+own `--only-changed`, a changed and an undeclared component digest, a two-project run
+and a smoke tier, a failing serial block, expired evidence, and calendar drift.
+Set `DIFFPROWL_PLAYWRIGHT_MODULES` to a `node_modules` with `@playwright/test` and
+Chromium installed.
 
 [Playwright reporter API](https://playwright.dev/docs/api/class-reporter) ·
 [WebdriverIO JUnit reporter](https://webdriver.io/docs/junit-reporter/) ·

@@ -5,6 +5,12 @@ consumers pin; see `build.json` in each release for the producing workflow run.
 
 ## [Unreleased]
 
+## [0.3.0-rc.1]
+
+First release with `diffprowl-*` asset names (`diffprowl-linux-x86_64`,
+`diffprowl-darwin-arm64`, `SHA256SUMS`, `build.json`). v0.2.0-rc.2 predates `observe`
+and shipped `panthera-*` assets.
+
 - Renamed Panthera to DiffProwl. New builds use the `diffprowl` binary and asset names.
   The pytest plugins accept both `--diffprowl-*` and legacy `--panthera-*` options.
 - Licensed the project source code under Apache-2.0.
@@ -37,6 +43,12 @@ consumers pin; see `build.json` in each release for the producing workflow run.
   `behaviour` (fingerprinted, never written) or `selection` (narrowing). Inventory changes
   are classified per case (`new_case`, explained removals), and `shared_changes` names
   what changed in the shared fingerprint. E2E baseline schema 6.
+- `volatile` cases (by tag or spec glob) are always selected, and `max_evidence_age_hours`
+  expires old evidence (`evidence_expired`). The observation time is recorded in the
+  baseline and passed to the planner (`--observation-time`, planner schema 3 fields
+  `observed_at` and `max_evidence_age`). The reporter exports tags. E2E baseline schema 7.
+- Synthetic Compose-stack Playwright fixture (`examples/e2e/stack`) and a live test that
+  runs the observation sequence against one full baseline.
 
 ## [0.2.0-rc.2]
 

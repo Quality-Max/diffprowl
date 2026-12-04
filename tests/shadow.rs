@@ -10,9 +10,12 @@ fn request() -> Request {
         schema: 1,
         shared: "same".into(),
         symbols: symbols.clone(),
+        observed_at: None,
+        max_evidence_age: None,
         baseline: Some(Baseline {
             shared: "same".into(),
             symbols,
+            observed_at: None,
             tests: BTreeMap::from([
                 (
                     "cancel".into(),
@@ -199,6 +202,7 @@ fn typed_expansion_reasons_are_stable_and_select_the_baseline_inventory() {
         (ExpandReason::NoBaseline, "no_baseline"),
         (ExpandReason::EmptyBaseline, "empty_baseline"),
         (ExpandReason::SharedInputChanged, "shared_input_changed"),
+        (ExpandReason::EvidenceExpired, "evidence_expired"),
         (ExpandReason::RemovedModule, "removed_module"),
         (ExpandReason::RemovedExternalInput, "removed_external_input"),
         (ExpandReason::InventoryChanged, "inventory_changed"),
@@ -221,6 +225,13 @@ fn typed_expansion_reasons_are_stable_and_select_the_baseline_inventory() {
                 // Removed modules take precedence over other inventory changes.
                 input.symbols.remove("module:billing.py");
                 input.symbols.remove("closure:tests/test_landing.py");
+                vec!["cancel", "landing", "subprocess"]
+            }
+            ExpandReason::EvidenceExpired => {
+                input.schema = 3;
+                input.observed_at = Some(100);
+                input.max_evidence_age = Some(10);
+                input.baseline.as_mut().unwrap().observed_at = Some(1);
                 vec!["cancel", "landing", "subprocess"]
             }
             ExpandReason::RemovedExternalInput => {
@@ -438,4 +449,61 @@ fn schema_3_closures_come_and_go_with_their_test_files() {
         plan(input).unwrap().expand_reason,
         Some(ExpandReason::InventoryChanged)
     );
+}
+
+fn aged(now: u64, then: Option<u64>, max: Option<u64>) -> Request {
+    let mut input = external_request();
+    input.observed_at = Some(now);
+    input.max_evidence_age = max;
+    input.baseline.as_mut().unwrap().observed_at = then;
+    input
+}
+
+#[test]
+fn evidence_older_than_the_maximum_age_expands_with_its_own_reason() {
+    let day = 86_400;
+    let fresh = plan(aged(10 * day, Some(9 * day), Some(2 * day))).unwrap();
+    assert!(!fresh.expand);
+    assert!(fresh.selected.is_empty());
+    let boundary = plan(aged(11 * day, Some(9 * day), Some(2 * day))).unwrap();
+    assert!(!boundary.expand);
+    for (now, then) in [
+        (12 * day, Some(9 * day)),
+        (10 * day, None),
+        (8 * day, Some(9 * day)),
+    ] {
+        let result = plan(aged(now, then, Some(2 * day))).unwrap();
+        assert_eq!(
+            result.expand_reason,
+            Some(ExpandReason::EvidenceExpired),
+            "{now} {then:?}"
+        );
+        assert_eq!(result.selected, ["a", "b", "both"]);
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["expand_reason"],
+            "evidence_expired"
+        );
+    }
+    // Without a maximum age, times are recorded but never expire evidence.
+    assert!(!plan(aged(100 * day, Some(day), None)).unwrap().expand);
+    // A changed shared fingerprint still takes precedence.
+    let mut input = aged(12 * day, Some(9 * day), Some(2 * day));
+    input.shared = "changed".into();
+    assert_eq!(
+        plan(input).unwrap().expand_reason,
+        Some(ExpandReason::SharedInputChanged)
+    );
+}
+
+#[test]
+fn evidence_age_needs_schema_3_and_an_explicit_observation_time() {
+    let mut input = aged(10, Some(9), Some(5));
+    input.observed_at = None;
+    assert!(plan(input).is_err());
+    let mut input = typed_request();
+    input.observed_at = Some(10);
+    assert!(plan(input).is_err());
+    let mut input = typed_request();
+    input.baseline.as_mut().unwrap().observed_at = Some(10);
+    assert!(plan(input).is_err());
 }

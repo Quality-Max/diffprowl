@@ -350,3 +350,116 @@ class ComposeStackSuite(unittest.TestCase):
         # Past the March switch the dated title names October: one new case, no expansion.
         drift = self.observe("calendar", "base", FIXTURE_TODAY="2027-03-29")
         self.assertEqual((drift["expand_reason"], drift["new_cases"]), (None, 1))
+
+    def test_the_observation_sequence_against_one_full_baseline(self):
+        """Each step is planned from the same full baseline; plan and reason are asserted."""
+        t0 = 1_796_400_000
+        at = ["--observation-time", str(t0 + 3600)]
+        base = self.observe("base", args=["--observation-time", str(t0)])
+        self.assertEqual(
+            (base["_code"], base["complete"], base["observed"], base["expand_reason"]), (0, True, 20, "no_baseline")
+        )
+        names = base["_names"]
+        by_group = {}
+        for node, name in names.items():
+            by_group.setdefault(name["group"], set()).add(node)
+
+        def cases_of(*groups):
+            return set().union(*(by_group[g] for g in groups))
+
+        # 1. No change: only pins, the flaky test, the calendar skip and the volatile test.
+        same = self.observe("1-same", "base", args=at)
+        always = set(same["selected"])
+        titles = sorted(names[n]["title_path"][-1] for n in always)
+        self.assertEqual(
+            titles,
+            [
+                "closes the day at midnight",
+                "exports the batch",
+                "known defect: rejects an empty code",
+                "known defect: remembers the session",
+                "recovers from a slow cart",
+            ],
+        )
+        self.assertEqual(
+            (same["expand_reason"], same["selected_by_reason"]), (None, {"not_reusable": 4, "volatile": 1})
+        )
+        self.assertEqual(same["inert_overridden"], ["scripts/report/format.ts"])
+        steps = {"1-same": same}
+
+        # 2. Documentation and reporting scripts only.
+        self.commit(
+            {
+                "docs/runbook.md": "# Runbook\n\nRestart the stack first.\n",
+                "scripts/report/summary.cjs": "// Prints nothing.\n",
+                "README.md": "# Fixture\n",
+            }
+        )
+        steps["2-docs"] = docs = self.observe("2-docs", "base", args=at)
+        self.assertEqual((docs["expand_reason"], set(docs["selected"])), (None, always))
+
+        # 3. One spec edited.
+        self.edit("tests/b-ui-search.spec.ts", "\n// edited\n")
+        steps["3-spec"] = spec = self.observe("3-spec", "base", args=at)
+        self.assertEqual(
+            (spec["expand_reason"], set(spec["selected"])), (None, always | cases_of("tests/b-ui-search.spec.ts"))
+        )
+        git(self.root, "revert", "--no-edit", "HEAD")
+
+        # 4. A helper edited: exactly its importers, a superset of Playwright's --only-changed.
+        self.edit("tests/b-helpers.ts", "\n// edited\n")
+        importers = ["tests/b-api-checkout.spec.ts", "tests/b-ui-cross.spec.ts", "tests/b-ui-search.spec.ts"]
+        steps["4-helper"] = helper = self.observe("4-helper", "base", args=at)
+        self.assertEqual((helper["expand_reason"], set(helper["selected"])), (None, always | cases_of(*importers)))
+        self.assertTrue(set(self.only_changed()) <= set(importers))
+        git(self.root, "revert", "--no-edit", "HEAD")
+
+        # 5. One component digest changed: its declared consumers.
+        moved = {**STACK, "image:app-b": "sha256:b2"}
+        steps["5-digest"] = digest = self.observe("5-digest", "base", args=at, stack=moved)
+        b_specs = [g for g in by_group if g.startswith("tests/b-")]
+        self.assertEqual((digest["expand_reason"], set(digest["selected"])), (None, always | cases_of(*b_specs)))
+
+        # 6. An undeclared external key: full, with a reason code.
+        steps["6-undeclared"] = undeclared = self.observe(
+            "6-undeclared", "base", args=at, stack={**STACK, "image:mail-mock": "sha256:m1"}
+        )
+        self.assertEqual(undeclared["expand_reason"], "undeclared_external_input")
+        self.assertEqual(len(undeclared["selected"]), 20)
+
+        # 7. A two-project invocation and the smoke tier: bounded plans from the full baseline.
+        steps["7-projects"] = projects = self.observe(
+            "7-projects", "base", args=at, runner=["--project=a-ui", "--project=b-api"]
+        )
+        in_projects = {n for n in names if names[n]["project"] in {"a-ui", "b-api"}}
+        self.assertEqual((projects["expand_reason"], projects["narrowed"]), (None, ["argv"]))
+        self.assertEqual((projects["observed"], set(projects["selected"])), (len(in_projects), always & in_projects))
+        steps["7-smoke"] = smoke = self.observe("7-smoke", "base", args=at, FIXTURE_TIER="smoke")
+        self.assertEqual((smoke["expand_reason"], smoke["narrowed"], smoke["observed"]), (None, ["environment"], 3))
+        undeclared_env = self.observe("7-undeclared-env", "base", args=at, FIXTURE_UNRELATED="flipped")
+        self.assertEqual((undeclared_env["expand_reason"], set(undeclared_env["selected"])), (None, always))
+        behaviour = self.observe("7-behaviour-env", "base", args=at, FIXTURE_LOCALE="de")
+        self.assertEqual(behaviour["expand_reason"], "shared_input_changed")
+        self.assertEqual(behaviour["shared_changes"]["components"], ["environment"])
+
+        # 8. A serial block failing on a defective component: complete, failure reported and planned.
+        steps["8-serial"] = serial = self.observe(
+            "8-serial", "base", args=at, stack={**STACK, "image:app-b": "sha256:broken"}
+        )
+        self.assertEqual((serial["_code"], serial["complete"], serial["not_run"]), (1, True, 2))
+        self.assertEqual([names[n]["title_path"][-1] for n in serial["failures"]], ["pays"])
+        self.assertEqual(serial["omitted_failures"], [])
+
+        # 9. Pins, skips, flaky and volatile cases are selected at every bounded step.
+        for name, step in steps.items():
+            if step["expand_reason"] is None:
+                observed = {n for n in names if n in step["_names"]} if step["narrowed"] else always
+                self.assertTrue(always & observed <= set(step["selected"]), name)
+
+        # 10. Evidence older than the limit: selected, with its own reason.
+        stale = self.observe("10-stale", "base", args=["--observation-time", str(t0 + 49 * 3600)])
+        self.assertEqual((stale["expand_reason"], len(stale["selected"])), ("evidence_expired", 20))
+
+        # The calendar moves past a switch day: the dated title is a new case, nothing expands.
+        drift = self.observe("calendar", "base", args=at, FIXTURE_TODAY="2027-03-29")
+        self.assertEqual((drift["expand_reason"], drift["new_cases"]), (None, 1))
