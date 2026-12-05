@@ -96,3 +96,114 @@ class PlaywrightBrowser(unittest.TestCase):
             self.assertEqual(report["selected_by_group"], {"landing.spec.cjs": 4})
             self.assertEqual(report["failures"], report["selected"])
             self.assertEqual(report["omitted_failures"], [])
+
+
+def git(root, *args):
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=root,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+
+
+SERIAL_SPEC = """import { test, expect } from '@playwright/test';
+test.describe.serial('checkout', () => {
+  test('opens', () => {});
+  test('pays', () => { expect(process.env.BREAK_PAYMENT ? 'declined' : 'paid').toBe('paid'); });
+  test('confirms', () => {});
+  test('emails', () => {});
+});
+test('pinned', () => { test.fail(); expect(1).toBe(2); });
+"""
+
+
+@unittest.skipUnless(os.environ.get("DIFFPROWL_PLAYWRIGHT_MODULES"), "requires a local Playwright installation")
+class PlaywrightRunShapes(unittest.TestCase):
+    """Run shapes that must neither invalidate the observation nor change the native run."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.root = self.work / "app"
+        (self.root / "tests").mkdir(parents=True)
+        (self.root / "node_modules").symlink_to(Path(os.environ["DIFFPROWL_PLAYWRIGHT_MODULES"]).resolve())
+        (self.root / ".gitignore").write_text("node_modules\ntest-results\nresults.json\n")
+        (self.root / "tests/checkout.spec.ts").write_text(SERIAL_SPEC)
+        (self.root / "scope.json").write_text(json.dumps({"schema": 1, "inputs": {}}))
+
+    def config(self, reporters):
+        (self.root / "playwright.config.ts").write_text(
+            "import { defineConfig } from '@playwright/test';\n"
+            f"export default defineConfig({{ testDir: './tests', retries: 1, workers: 2, reporter: {reporters} }});\n"
+        )
+        git(self.root, "init", "-q")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-qm", "fixture")
+
+    def observe(self, name, **env):
+        output = self.work / name
+        result = subprocess.run(
+            [ROOT / "target/debug/diffprowl", "observe", "playwright", "--scope", "scope.json", "--output", output]
+            + ["--runtime-id", "local", "--", "node_modules/.bin/playwright", "test"],
+            cwd=self.root,
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+        )
+        return result, json.loads((output / "report.json").read_text())
+
+    def native(self, **env):
+        return subprocess.run(
+            ["node_modules/.bin/playwright", "test"],
+            cwd=self.root,
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+        )
+
+    def test_a_failed_serial_block_gives_a_complete_red_observation(self):
+        self.config(
+            "[['list'], ...(process.env.DIFFPROWL_PLAYWRIGHT_REPORTER ? "
+            "[[process.env.DIFFPROWL_PLAYWRIGHT_REPORTER]] : [])]"
+        )
+        result, report = self.observe("red", BREAK_PAYMENT="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((report["complete"], report["observed"], report["not_run"]), (True, 5, 2))
+        self.assertEqual(len(report["failures"]), 1)
+        self.assertEqual(report["omitted_failures"], [])
+        self.assertTrue((self.work / "red/baseline.json").exists())
+
+    def test_a_config_without_the_reporter_line_is_incomplete_with_the_native_status(self):
+        self.config("[['list']]")
+        for env, code in (({}, 0), ({"BREAK_PAYMENT": "1"}, 1)):
+            with self.subTest(code=code):
+                result, report = self.observe(f"plain-{code}", **env)
+                self.assertEqual((result.returncode, report["exit_code"], report["complete"]), (code, code, False))
+                self.assertIn("reporter", report["receipt_problem"])
+                self.assertIsNone(report["omitted_failures"])
+
+    def test_silent_project_reporters_keep_playwrights_default_terminal_output(self):
+        # Every configured reporter writes files only: Playwright then adds its own
+        # terminal reporter. The observer's reporter must not suppress it.
+        self.config(
+            "[['json', { outputFile: 'results.json' }], ...(process.env.DIFFPROWL_PLAYWRIGHT_REPORTER ? "
+            "[[process.env.DIFFPROWL_PLAYWRIGHT_REPORTER]] : [])]"
+        )
+        native = self.native(CI="")
+        observed, report = self.observe("silent", CI="")
+        self.assertTrue(report["complete"])
+        self.assertIn("5 passed", native.stdout)
+        self.assertIn("5 passed", observed.stdout)

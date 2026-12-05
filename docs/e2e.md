@@ -10,7 +10,11 @@ application. DiffProwl runs all scoped tests on every invocation.
 Append the embedded reporter in the existing JS/TS Playwright configuration. Keep
 the project's current reporters. The observer sets the reporter path for the child
 process. The reporter records one case per project and repeat, including its retry
-outcomes. Runner errors and interruptions invalidate the comparison.
+outcomes. Runner errors, interruptions, a stop at `--max-failures` and tests that
+never started invalidate the comparison. The reporter prints nothing, never throws
+into the runner and does not count as a terminal reporter, so Playwright picks the
+same default output with or without it. A branch whose configuration lacks the line
+below still runs normally; its report is incomplete and names the missing reporter.
 
 ```js
 reporter: [
@@ -119,6 +123,68 @@ state for devices and accounts. The observer cannot detect hidden changes on a
 remote device or endpoint. Keep generated dependencies and evidence outside Git
 or in ignored directories, and include relevant ignored inputs in the runtime identity.
 
+## The native run always happens
+
+Once a command follows `--`, DiffProwl runs it exactly once and exits with its
+status. A signal maps to 128 plus the signal number. Exit 2 means only that no
+command was supplied. Problems found before the run, such as an invalid scope, an
+existing output directory, a working directory other than the Git root, or unknown
+options, are recorded as `pre_run_problem` with `expand_reason: "observer_unavailable"`.
+The binary launches and waits for the native command and provides its private
+results directory even without `python3`. Preparation and collection each have
+up to 60 seconds. If either fails, the binary keeps the native status and reports
+that observation was unavailable. The native command has no observer time limit.
+If the report cannot be placed, the problem goes to stderr. A command that cannot
+be found exits 127, as in a POSIX shell.
+
+## Red runs and serial blocks
+
+After a failure inside `test.describe.serial`, Playwright skips the rest of the
+block without starting it, including in the retry of the block. These cases are
+counted in `not_run`. They are never a pass and are never reused, but they do not
+invalidate the observation when a failure in the same file and project explains
+them. A complete red run reports `failures` and `omitted_failures`. From a clean
+checkout it also writes `baseline.json`, where failed and not-run cases are
+recorded as not passed and are selected by every later plan.
+
+## Shallow checkouts
+
+The observer checks that the baseline commit is an ancestor of the current commit.
+A distinct reason names each way that check can fail:
+
+| Reason | Meaning |
+|---|---|
+| `unreadable_baseline` | The baseline file is missing or is not JSON. |
+| `baseline_schema_unsupported` | An older collector wrote it. Run a full observation. |
+| `baseline_commit_unavailable` | This clone does not contain the baseline commit, for example with `fetch-depth: 1`. |
+| `baseline_ancestry_unverifiable` | The commit is present, but the shallow history ends before reaching it. |
+| `incompatible_baseline` | A different runner, or a commit that is not an ancestor. |
+
+Ancestry needs commit objects only. After a shallow checkout, fetch the history
+without trees or file contents:
+
+```sh
+git fetch --filter=tree:0 --unshallow origin
+```
+
+This was verified with Git 2.52 against a `file://` remote that allows filters.
+After the fetch, `git merge-base --is-ancestor` succeeds with the remote URL
+removed and `GIT_NO_LAZY_FETCH=1` set, and trees of older commits stay absent.
+The fetch turns the clone into a partial clone. Later commands that need an old tree
+fetch it on demand, which needs credentials for a private repository. The observer
+needs only the current tree. The remote must support partial clone, as GitHub does.
+`--deepen=N` also works when the baseline is at most N commits behind, but the
+clone stays shallow.
+
+## Naming omitted failures
+
+`report.json` identifies cases only by hash. To triage a failure, pass
+`--identities PATH`. The observer then creates a new file there with mode 0600
+that maps each hash to its project, spec file, title path and line, or for JUnit
+to its classname, name and XML file. It never replaces an existing path, and the
+report does not mention the file. Test titles may contain data the application
+considers sensitive, so keep this file out of shared artifacts.
+
 ## Evidence and exit status
 
 Each run writes `report.json` with the source and baseline commits, full runner
@@ -130,14 +196,17 @@ against that original decision, including when the observed inventory expands.
 Runner output, screenshots, session capabilities and raw XML stay out of the
 DiffProwl report. Store the artifacts in private application-controlled storage.
 
-A complete, successful run in a clean committed checkout can also produce
-`baseline.json`. Reuse it only within the same trusted application and lane.
+A complete run in a clean committed checkout can also produce `baseline.json`,
+whether or not its tests passed. Reuse it only within the same trusted application
+and lane.
 The observer checks Git ancestry, the engine, command, scope, tracked inputs,
 runtime identity and observed inventory. Dirty inputs or a changed inventory
 expand the plan. An incomplete report has `complete: false` and
 `omitted_failures: null`. Check these fields independently of the native exit
 status. The normal CI gate still receives the runner's status. Selection counts
 measure cases. The timing fields record planning and full-suite execution separately.
+This is report schema 2 and baseline schema 2. A schema 1 baseline is not
+reinterpreted; it gives `baseline_schema_unsupported`.
 
 [Playwright reporter API](https://playwright.dev/docs/api/class-reporter) ·
 [WebdriverIO JUnit reporter](https://webdriver.io/docs/junit-reporter/) ·
