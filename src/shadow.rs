@@ -1,7 +1,15 @@
 //! Conservative planning for externally collected, real-workflow evidence.
 use crate::Result;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+// Absent fields default to None. A supplied field keeps its presence even when null.
+fn present_time<'de, D>(deserializer: D) -> std::result::Result<Option<Option<u64>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -9,6 +17,13 @@ pub struct Baseline {
     pub shared: String,
     pub symbols: BTreeMap<String, String>,
     pub tests: BTreeMap<String, TestEvidence>,
+    /// Schema 3: Unix time at which this evidence was observed.
+    #[serde(
+        default,
+        deserialize_with = "present_time",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub observed_at: Option<Option<u64>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -25,6 +40,13 @@ pub struct Request {
     pub shared: String,
     pub symbols: BTreeMap<String, String>,
     pub baseline: Option<Baseline>,
+    /// Schema 3: Unix time of this request's observation. Supplied by the caller so
+    /// that the same request always produces the same plan.
+    #[serde(default, deserialize_with = "present_time")]
+    pub observed_at: Option<Option<u64>>,
+    /// Schema 3: maximum age in seconds of reusable evidence.
+    #[serde(default, deserialize_with = "present_time")]
+    pub max_evidence_age: Option<Option<u64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -42,6 +64,7 @@ pub enum ExpandReason {
     NoBaseline,
     EmptyBaseline,
     SharedInputChanged,
+    EvidenceExpired,
     RemovedModule,
     RemovedExternalInput,
     InventoryChanged,
@@ -123,6 +146,20 @@ fn inventory_expansion(request: &Request, old: &Baseline) -> Option<ExpandReason
     None
 }
 
+/// Evidence without an observation time, or observed after the request, has no
+/// known age and is treated as expired.
+fn expired(request: &Request, old: &Baseline) -> bool {
+    match (
+        request.max_evidence_age.flatten(),
+        request.observed_at.flatten(),
+        old.observed_at.flatten(),
+    ) {
+        (None, _, _) => false,
+        (Some(max), Some(now), Some(then)) => now < then || now - then > max,
+        _ => true,
+    }
+}
+
 pub fn plan(request: Request) -> Result<Plan> {
     if !matches!(request.schema, 1..=3) || (request.schema == 1 && request.symbols.is_empty()) {
         return Err("invalid shadow request schema or empty symbol inventory".into());
@@ -150,10 +187,21 @@ pub fn plan(request: Request) -> Result<Plan> {
         }
     }
 
+    let timed = request.observed_at.is_some()
+        || request.max_evidence_age.is_some()
+        || request.baseline.iter().any(|old| old.observed_at.is_some());
+    if timed && request.schema < 3 {
+        return Err("observation times need shadow request schema 3".into());
+    }
+    if request.max_evidence_age.flatten().is_some() && request.observed_at.flatten().is_none() {
+        return Err("a maximum evidence age needs the request's observation time".into());
+    }
+
     use ExpandReason::*;
     let expansion = match &request.baseline {
         None => Some(NoBaseline),
         Some(old) if old.shared != request.shared => Some(SharedInputChanged),
+        Some(old) if expired(&request, old) => Some(EvidenceExpired),
         Some(old) => inventory_expansion(&request, old)
             .or_else(|| old.tests.is_empty().then_some(EmptyBaseline)),
     };

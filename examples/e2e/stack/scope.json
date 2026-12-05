@@ -19,5 +19,11 @@
     "FIXTURE_TIER": "selection",
     "FIXTURE_SMOKE_SPECS": "selection",
     "FIXTURE_LOCALE": "behaviour"
-  }
+  },
+  "volatile": {
+    "tags": [
+      "@clock"
+    ]
+  },
+  "max_evidence_age_hours": 48
 }

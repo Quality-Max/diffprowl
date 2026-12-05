@@ -54,6 +54,7 @@ module.exports = class DiffProwlReporter {
         group: relative(test.location.file),
         titlePath: test.titlePath().slice(3), // Drops the root, project and file suites.
         line: test.location.line,
+        tags: test.tags || [],
         outcome: test.outcome(),
         expected: test.expectedStatus,
         // workerIndex -1: Playwright skipped the attempt without starting it.

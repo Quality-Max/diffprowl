@@ -477,8 +477,13 @@ Schema 1 and 2 requests are unchanged and reject `external:` keys. In schema 3, 
 `closure:<file>` key belongs to one test file: an added key keeps existing evidence,
 and a removed key selects the tests that depended on it.
 
+Schema 3 requests may carry `observed_at` (Unix seconds) and `max_evidence_age`
+(seconds), and baselines `observed_at`. Evidence older than the maximum age, without
+an observation time, or observed after the request expands with `evidence_expired`.
+The caller supplies the time, so a request always produces the same plan.
+
 An expanded schema 2 or 3 result includes one `expand_reason` code in priority
-order: `no_baseline`, `shared_input_changed`, `removed_module`,
+order: `no_baseline`, `shared_input_changed`, `evidence_expired`, `removed_module`,
 `removed_external_input`, `inventory_changed`, or `empty_baseline`. Successful bounded plans omit
 `expand_reason`. Callers must run the full current inventory on expansion,
 including tests absent from the baseline. They must check current test
