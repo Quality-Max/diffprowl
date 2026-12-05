@@ -237,6 +237,7 @@ fn report_unobserved(options: &[String], code: i32, elapsed: f64) {
             "external_inputs": null,
             "unmatched_consumers": [],
             "unresolved_imports": {},
+            "inert_overridden": [],
             "selected_by_reason": {},
             "planning_seconds": null,
             "full_run_seconds": elapsed,

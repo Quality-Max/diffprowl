@@ -23,9 +23,9 @@ from js_closure import Graph
 from shadow import plan_shadow
 
 REPORT_SCHEMA = 2
-BASELINE_SCHEMA = 4
+BASELINE_SCHEMA = 5
 PLANNER_SCHEMA = 3
-SCOPE_KEYS = {"schema", "inputs", "external", "junit_reports", "failure_exit_codes"}
+SCOPE_KEYS = {"schema", "inputs", "external", "inert", "junit_reports", "failure_exit_codes"}
 EXTERNAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}\Z")
 # Playwright's own search order when no --config is given.
 DEFAULT_CONFIGS = [f"playwright.config.{ext}" for ext in ("ts", "js", "mts", "mjs", "cts", "cjs")]
@@ -80,8 +80,8 @@ def derive(state, groups, setup_groups, info):
     """Typed inputs, shared fingerprint and per-group dependencies for one observed inventory.
 
     Each spec's tests depend on `closure:<spec>`, the fingerprint of every tracked
-    file its static import closure reaches. Files no closure reaches stay shared, as do
-    the closures of the configuration, global setup and teardown, and setup projects.
+    file its static import closure reaches. Unowned files outside those closures stay
+    shared unless listed as inert. Configuration and setup closures are always shared.
     """
     entries, scope = state.tree.entries if state.tree else {}, state.scope
     owners = scope["inputs"]
@@ -124,7 +124,14 @@ def derive(state, groups, setup_groups, info):
             if name is not None and name not in roots:
                 # The runner loaded setup code that the configuration closure did not find.
                 problems.add("unrecognized_config" if name == info.get("config") else "unrecognized_global_setup")
-    shared_files = {p: v for p, v in entries.items() if p in roots or (p not in owners and p not in reached)}
+    # Inert files are reviewed as unable to affect any test. A closure or the setup
+    # closure reaching one overrides that review, and the report names the file.
+    inert = [glob(pattern) for pattern in scope.get("inert", [])]
+    listed = {p for p in entries if any(pattern.match(p) for pattern in inert)}
+    overridden = sorted(listed & (reached | roots))
+    shared_files = {
+        p: v for p, v in entries.items() if p in roots or (p not in owners and p not in reached and p not in listed)
+    }
     shared = digest(
         [
             state.runner,
@@ -138,7 +145,14 @@ def derive(state, groups, setup_groups, info):
             undeclared,
         ]
     )
-    return {"symbols": symbols, "shared": shared}, dependencies, unmatched, unresolved, sorted(problems)
+    return types.SimpleNamespace(
+        inputs={"symbols": symbols, "shared": shared},
+        dependencies=dependencies,
+        unmatched=unmatched,
+        unresolved=unresolved,
+        problems=sorted(problems),
+        inert_overridden=overridden,
+    )
 
 
 def glob(pattern):
@@ -342,6 +356,8 @@ def read_scope(path, runner):
         raise ObservationError("unknown scope key")
     if scope["schema"] == 1 and "external" in scope:
         raise ObservationError("external inputs require scope schema 2")
+    if scope["schema"] == 1 and "inert" in scope:
+        raise ObservationError("inert patterns require scope schema 2")
     external = scope.get("external", {})
     if not isinstance(external, dict) or not all(isinstance(n, str) and EXTERNAL_NAME.match(n) for n in external):
         raise ObservationError("invalid external input names")
@@ -350,6 +366,11 @@ def read_scope(path, runner):
             raise ObservationError("invalid input consumers")
     if not all(relative(name) for name in scope["inputs"]):
         raise ObservationError("invalid input path")
+    inert = scope.get("inert", [])
+    if not isinstance(inert, list) or not all(
+        isinstance(p, str) and p.strip() and not p.startswith("/") for p in inert
+    ):
+        raise ObservationError("invalid inert patterns")
     if runner == "appium":
         reports = scope.get("junit_reports")
         if not isinstance(reports, list) or not reports or not all(relative(p) and p.endswith(".xml") for p in reports):
@@ -514,7 +535,9 @@ def finish(args, state, directory, code, elapsed):
     groups = {case["group"] for case in cases.values()}
     setup_groups = {c["group"] for c in cases.values() if c["project"] in info.get("setup_projects", ())}
     # Consumer patterns resolve against the observed inventory; the baseline records the result.
-    inputs, dependencies, unmatched, unresolved, problems = derive(state, groups, setup_groups, info)
+    derived = derive(state, groups, setup_groups, info)
+    inputs, dependencies, unmatched = derived.inputs, derived.dependencies, derived.unmatched
+    unresolved, problems = derived.unresolved, derived.problems
     mapped = {group for group, keys in dependencies.items() if keys}
     plan, planned = {}, None
     try:
@@ -587,6 +610,7 @@ def finish(args, state, directory, code, elapsed):
             ),
             unmatched_consumers=unmatched if complete else [],
             unresolved_imports=unresolved,
+            inert_overridden=derived.inert_overridden,
             planning_seconds=planning_seconds,
             full_run_seconds=elapsed,
         ),
@@ -640,6 +664,7 @@ def report(args, state, **fields):
         "external_inputs": getattr(state, "external", None),
         "unmatched_consumers": [],
         "unresolved_imports": {},
+        "inert_overridden": [],
         "selected_by_reason": {},
         "planning_seconds": getattr(state, "planning_seconds", None),
         "full_run_seconds": None,

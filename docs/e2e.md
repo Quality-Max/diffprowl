@@ -145,14 +145,27 @@ with `unrecognized_global_setup`. A tracked file that no closure reaches stays s
 **Files read at runtime are invisible to closures.** Test data loaded with
 `fs.readFileSync`, a directory listing, or a file a helper locates by computed path
 is not an import. Declare such a file in `inputs` with its consumers, or leave it
-shared. Deleting a spec while keeping a helper only it imported makes that helper
-shared, which expands the next plan.
+shared. Never list it as inert. Deleting a spec while keeping a helper only it
+imported makes that helper shared, which expands the next plan.
 
 Closures depend on the observed list of spec files, which a selective runner would
 take from `playwright test --list`. The observer therefore plans after the run from
 the tree verified before it, and never from the observed outcomes.
 `planning_seconds` measures that work. `selected_by_reason` counts the selected
 cases per reason.
+
+### Inert files
+
+Documentation, CI summaries and other files that no test reads still change in most
+commits. List them as `inert` globs in a schema 2 scope, for example
+`"inert": ["README.md", "docs/**", "scripts/report/**"]`. A schema 1 scope that
+includes `inert` is rejected. Listed files leave the shared fingerprint, so a
+commit that touches only them plans just the cases that are never reused. The list
+is part of the scope fingerprint: review it like code. There are no defaults.
+Workflow files, lockfiles, `docker/` or Compose files and runner
+configuration stay shared unless the application lists them. A listed file that a
+spec closure or the setup closure reaches is not inert: the closure wins, and the
+report names the file in `inert_overridden`.
 
 ### Inputs outside the repository
 
@@ -293,7 +306,7 @@ expand the plan. An incomplete report has `complete: false` and
 `omitted_failures: null`. Check these fields independently of the native exit
 status. The normal CI gate still receives the runner's status. Selection counts
 measure cases. The timing fields record planning and full-suite execution separately.
-This is report schema 2 and baseline schema 4. An older baseline is not
+This is report schema 2 and baseline schema 5. An older baseline is not
 reinterpreted; it gives `baseline_schema_unsupported`. Plans use planner schema 3.
 
 [Playwright reporter API](https://playwright.dev/docs/api/class-reporter) ·

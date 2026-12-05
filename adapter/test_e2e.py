@@ -219,6 +219,17 @@ sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
         )
         return result.returncode, json.loads((output / "report.json").read_text())
 
+    def test_schema_one_rejects_inert_patterns(self):
+        scope_path = self.root / "scope.json"
+        scope = json.loads(scope_path.read_text())
+        scope["inert"] = ["docs/**"]
+        scope_path.write_text(json.dumps(scope))
+        self.commit()
+        code, report = self.observe("legacy", EXIT="7")
+        self.assertEqual((code, report["pre_run_problem"]), (7, "inert patterns require scope schema 2"))
+        self.assertEqual(report["expand_reason"], "observer_unavailable")
+        self.assertFalse((self.artifacts / "legacy/baseline.json").exists())
+
     def test_full_control_observes_bounded_plan_and_a_failure(self):
         self.assertEqual(self.observe("base")[1]["expand_reason"], "no_baseline")
         self.assertEqual(self.observe("same", "base")[1]["selected"], [])
@@ -415,13 +426,15 @@ class ImportClosures(FakePlaywrightRepository):
                 self.assertTrue(report["complete"])
                 self.assertFalse((self.work / name / "baseline.json").exists())
 
-    def test_explicit_ownership_does_not_make_global_setup_dependencies_local(self):
-        self.commit({"scope.json": json.dumps({"schema": 2, "inputs": {"tests/seed.ts": ["tests/c.spec.ts"]}})})
+    def test_global_setup_dependencies_stay_shared_when_owned_and_listed_as_inert(self):
+        scope = {"schema": 2, "inputs": {"tests/seed.ts": ["tests/c.spec.ts"]}, "inert": ["tests/seed.ts"]}
+        self.commit({"scope.json": json.dumps(scope)})
         self.observe("base", FAKE_GLOBAL_SETUP="tests/global-setup.ts")
         self.commit({"tests/seed.ts": "export const seed = () => 2;\n"})
         report = self.observe("edited", "base", FAKE_GLOBAL_SETUP="tests/global-setup.ts")
         self.assertEqual(report["expand_reason"], "shared_input_changed")
         self.assertEqual(len(report["selected"]), report["observed"])
+        self.assertEqual(report["inert_overridden"], ["tests/seed.ts"])
 
     def test_absolute_config_options_allow_a_bounded_plan(self):
         config = self.root / "playwright.config.ts"
@@ -435,6 +448,48 @@ class ImportClosures(FakePlaywrightRepository):
                 self.observe(baseline, runner_args=runner_args)
                 report, groups = self.selected_groups(f"same-{index}", baseline, runner_args=runner_args)
                 self.assertEqual((report["expand_reason"], groups), (None, self.ALWAYS))
+
+
+class InertFiles(FakePlaywrightRepository):
+    FILES = {
+        "README.md": "# App\n",
+        "docs/runbook.md": "Start the stack.\n",
+        "scripts/report/summary.cjs": "console.log('summary');\n",
+        "scripts/report/format.ts": "export const format = (s) => `[${s}]`;\n",
+        ".github/workflows/e2e.yml": "on: push\n",
+        "tests/a.spec.ts": "test('one'\n",
+        "tests/b.spec.ts": "import { format } from '../scripts/report/format';\ntest('two'\n",
+    }
+    SCOPE = {"schema": 2, "inputs": {}, "inert": ["README.md", "docs/**", "scripts/report/**"]}
+    DOCS = {
+        "README.md": "# App, revised\n",
+        "docs/runbook.md": "Restart first.\n",
+        "scripts/report/summary.cjs": "//\n",
+    }
+
+    def test_a_docs_only_commit_reuses_everything_reusable(self):
+        self.observe("base")
+        self.commit(self.DOCS)
+        report = self.observe("docs", "base")
+        self.assertEqual((report["expand_reason"], report["selected"]), (None, []))
+        self.assertEqual(report["inert_overridden"], ["scripts/report/format.ts"])
+
+    def test_without_an_inert_list_the_same_commit_expands(self):
+        self.commit({"scope.json": json.dumps({"schema": 2, "inputs": {}})})
+        self.observe("base")
+        self.commit(self.DOCS)
+        self.assertEqual(self.observe("docs", "base")["expand_reason"], "shared_input_changed")
+
+    def test_an_inert_file_a_spec_imports_still_selects_that_spec(self):
+        self.observe("base")
+        self.commit({"scripts/report/format.ts": "export const format = (s) => `<${s}>`;\n"})
+        report, groups = self.selected_groups("format", "base")
+        self.assertEqual((report["expand_reason"], groups), (None, ["tests/b.spec.ts"]))
+
+    def test_unlisted_workflow_files_stay_shared(self):
+        self.observe("base")
+        self.commit({".github/workflows/e2e.yml": "on: [push, pull_request]\n"})
+        self.assertEqual(self.observe("workflow", "base")["expand_reason"], "shared_input_changed")
 
 
 class NeverBlocksTheNativeRun(unittest.TestCase):

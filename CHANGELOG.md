@@ -28,6 +28,9 @@ consumers pin; see `build.json` in each release for the producing workflow run.
   Unresolvable imports make a spec unobserved and always selected; configuration, global
   setup and setup-project closures stay shared. Planning now uses the observed spec list.
   Reports add `selected_by_reason` and `unresolved_imports`. E2E baseline schema 4.
+- An explicit `inert` glob list in schema 2 scopes removes reviewed files from the shared
+  fingerprint. No defaults; a closure reaching a listed file wins and is reported in
+  `inert_overridden`. E2E baseline schema 5.
 
 ## [0.2.0-rc.2]
 
