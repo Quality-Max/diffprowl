@@ -401,3 +401,41 @@ fn external_keys_need_schema_3_and_a_name() {
     input.schema = 3;
     assert!(plan(input).unwrap().selected.is_empty());
 }
+
+#[test]
+fn schema_3_closures_come_and_go_with_their_test_files() {
+    let request = |current: serde_json::Value| -> Request {
+        serde_json::from_value(serde_json::json!({
+            "schema": 3,
+            "shared": "same",
+            "symbols": current,
+            "baseline": {
+                "shared": "same",
+                "symbols": {"closure:a.spec.ts": "a1", "closure:b.spec.ts": "b1"},
+                "tests": {
+                    "a": {"passed": true, "dependencies": ["closure:a.spec.ts"]},
+                    "b": {"passed": true, "dependencies": ["closure:b.spec.ts"]}
+                }
+            }
+        }))
+        .unwrap()
+    };
+    // A new spec file: existing evidence stays valid.
+    let result = plan(request(serde_json::json!({
+        "closure:a.spec.ts": "a1", "closure:b.spec.ts": "b1", "closure:c.spec.ts": "c1"
+    })))
+    .unwrap();
+    assert!(!result.expand);
+    assert!(result.selected.is_empty());
+    // A removed spec file selects only its own tests.
+    let result = plan(request(serde_json::json!({"closure:a.spec.ts": "a1"}))).unwrap();
+    assert!(!result.expand);
+    assert_eq!(result.selected, ["b"]);
+    // Schema 2 keeps treating closure inventory changes as expansions.
+    let mut input = request(serde_json::json!({"closure:a.spec.ts": "a1"}));
+    input.schema = 2;
+    assert_eq!(
+        plan(input).unwrap().expand_reason,
+        Some(ExpandReason::InventoryChanged)
+    );
+}

@@ -67,6 +67,7 @@ fn observe(args: &[String]) -> Result<i32> {
             serde_json::json!({
                 "shadow.py": include_str!("../adapter/shadow.py"),
                 "e2e.py": include_str!("../adapter/e2e.py"),
+                "js_closure.py": include_str!("../adapter/js_closure.py"),
             }),
             &adapter_args,
         )
@@ -235,6 +236,8 @@ fn report_unobserved(options: &[String], code: i32, elapsed: f64) {
             "omitted_failures": null,
             "external_inputs": null,
             "unmatched_consumers": [],
+            "unresolved_imports": {},
+            "selected_by_reason": {},
             "planning_seconds": null,
             "full_run_seconds": elapsed,
         });

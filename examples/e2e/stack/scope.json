@@ -1,0 +1,8 @@
+{
+  "schema": 2,
+  "inputs": {},
+  "external": {
+    "image:app-a": ["tests/a-*.spec.ts", "tests/b-ui-cross.spec.ts"],
+    "image:app-b": ["tests/b-*.spec.ts"]
+  }
+}

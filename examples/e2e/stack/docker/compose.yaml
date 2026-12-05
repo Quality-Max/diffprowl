@@ -1,0 +1,6 @@
+# Started by CI before the tests. Changing it changes the system under test.
+services:
+  app-a:
+    image: example.invalid/app-a:main
+  app-b:
+    image: example.invalid/app-b:main

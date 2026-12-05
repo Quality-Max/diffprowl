@@ -98,17 +98,23 @@ fn inventory_expansion(request: &Request, old: &Baseline) -> Option<ExpandReason
     {
         return Some(RemovedModule);
     }
+    // Schema 3 closures belong to one test file each: a new file brings new tests,
+    // which callers must run, and a removed file selects the tests that used it.
+    let per_file_closures = request.schema >= 3;
     for key in removed {
         match input_kind(key, request.schema) {
             // The environment no longer supplies an input that evidence depended on.
             Some(InputKind::External) => return Some(RemovedExternalInput),
             Some(InputKind::Function | InputKind::File | InputKind::Directory) => {}
+            Some(InputKind::Closure) if per_file_closures => {}
             _ => inventory_changed = true,
         }
     }
     if inventory_changed
         || request.symbols.keys().any(|key| {
-            input_kind(key, request.schema) != Some(InputKind::Function)
+            let kind = input_kind(key, request.schema);
+            kind != Some(InputKind::Function)
+                && !(per_file_closures && kind == Some(InputKind::Closure))
                 && !old.symbols.contains_key(key)
         })
     {

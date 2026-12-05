@@ -37,6 +37,9 @@ class FakePlaywrightRepository(unittest.TestCase):
         self.work = Path(work.name)
         self.root = self.work / "app"
         self.root.mkdir()
+        # An installed package, ignored by Git like a real node_modules.
+        (self.root / "node_modules/@playwright/test").mkdir(parents=True)
+        self.write({".gitignore": "node_modules\n"})
         self.write(self.FILES)
         self.write({"scope.json": json.dumps(self.SCOPE)})
         git_in(self.root, "init", "-q")
@@ -74,6 +77,11 @@ class FakePlaywrightRepository(unittest.TestCase):
         report["_code"] = result.returncode
         return report
 
+    def selected_groups(self, name, *args, **kwargs):
+        identities = self.work / f"{name}.names.json"
+        report = self.observe(name, *args, args=["--identities", identities], **kwargs)
+        return report, sorted({json.loads(identities.read_text())[n]["group"] for n in report["selected"]})
+
 
 class ExternalInputs(FakePlaywrightRepository):
     FILES = {
@@ -87,11 +95,6 @@ class ExternalInputs(FakePlaywrightRepository):
         "external": {"image:app-a": ["tests/a-*.spec.ts"], "image:app-b": ["tests/b-*.spec.ts"]},
     }
     STACK = {"image:app-a": "sha256:aaaa-private-digest", "image:app-b": "sha256:bbbb-private-digest"}
-
-    def selected_groups(self, name, *args, **kwargs):
-        identities = self.work / f"{name}.names.json"
-        report = self.observe(name, *args, args=["--identities", identities], **kwargs)
-        return report, sorted({json.loads(identities.read_text())[n]["group"] for n in report["selected"]})
 
     def test_a_changed_digest_selects_only_its_declared_consumers(self):
         base, _ = self.selected_groups("base", external=self.STACK)
@@ -327,7 +330,7 @@ sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
             with self.subTest(name=name):
                 external.write_text(initial)
                 code, report = self.observe(name, "base", extra=extra, CHANGE_EXTERNAL=value)
-                self.assertEqual((code, report["complete"], report["planned_before_run"]), (0, False, []))
+                self.assertEqual((code, report["complete"], report["planned_before_run"]), (0, False, None))
                 self.assertEqual(report["expand_reason"], "inputs_changed_during_run")
                 self.assertEqual(len(report["selected"]), 2)
                 self.assertFalse((self.artifacts / name / "baseline.json").exists())
@@ -341,6 +344,97 @@ sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
         self.assertEqual((code, report["complete"]), (3, True))
         code, report = self.observe("infra", "base", EXIT="3")
         self.assertEqual((code, report["complete"]), (3, False))
+
+
+class ImportClosures(FakePlaywrightRepository):
+    FILES = {
+        "playwright.config.ts": (
+            "import { defineConfig } from '@playwright/test';\n"
+            "export default defineConfig({ testDir: './tests', globalSetup: './tests/global-setup.ts' });\n"
+        ),
+        "tests/global-setup.ts": "import { seed } from './seed';\nexport default async () => seed();\n",
+        "tests/seed.ts": "export const seed = () => 1;\n",
+        "tests/shared.ts": "export const prefix = 'run';\n",
+        "tests/helpers.ts": "import { prefix } from './shared';\nexport const label = (t) => prefix + t;\n",
+        "tests/only-a.ts": "export const a = 1;\n",
+        "tests/data.txt": "read at runtime through fs\n",
+        "tests/a.spec.ts": "import { label } from './helpers';\nimport { a } from './only-a';\ntest('one'\ntest('two'\n",
+        "tests/b.spec.ts": "import { label } from './helpers';\ntest('three'\n",
+        "tests/c.spec.ts": "import { seed } from './seed';\ntest('four'\n",
+        "tests/dynamic.spec.ts": "const page = require(process.env.PAGE);\ntest('five'\n",
+    }
+    ALWAYS = ["tests/dynamic.spec.ts"]
+
+    def test_each_edit_selects_exactly_the_specs_whose_closure_contains_it(self):
+        self.observe("base")
+        report, groups = self.selected_groups("same", "base")
+        self.assertEqual((report["expand_reason"], groups), (None, self.ALWAYS))
+        self.assertEqual(report["selected_by_reason"], {"unresolved_import": 2})
+        self.assertEqual(list(report["unresolved_imports"]), self.ALWAYS)
+        for edited, importers in [
+            ("tests/only-a.ts", ["tests/a.spec.ts"]),
+            ("tests/helpers.ts", ["tests/a.spec.ts", "tests/b.spec.ts"]),
+            ("tests/shared.ts", ["tests/a.spec.ts", "tests/b.spec.ts"]),
+            ("tests/b.spec.ts", ["tests/b.spec.ts"]),
+        ]:
+            with self.subTest(edited):
+                self.commit({edited: (self.root / edited).read_text() + "// edited\n"})
+                name = edited.replace("/", "-")
+                report, groups = self.selected_groups(name, "base")
+                self.assertEqual(report["expand_reason"], None)
+                self.assertEqual(groups, sorted(importers + self.ALWAYS))
+                git_in(self.root, "revert", "--no-edit", "HEAD")
+
+    def test_setup_code_and_unreached_files_stay_shared(self):
+        self.observe("base")
+        for edited in ["tests/seed.ts", "tests/global-setup.ts", "playwright.config.ts", "tests/data.txt"]:
+            with self.subTest(edited):
+                self.commit({edited: (self.root / edited).read_text() + "// edited\n"})
+                report = self.observe(edited.replace("/", "-"), "base")
+                self.assertEqual(report["expand_reason"], "shared_input_changed")
+                git_in(self.root, "revert", "--no-edit", "HEAD")
+
+    def test_setup_the_runner_loaded_but_the_configuration_did_not_name_is_not_trusted(self):
+        self.observe("base")
+        report = self.observe("hidden", "base", FAKE_GLOBAL_SETUP="tests/hidden-setup.ts")
+        self.assertEqual(report["expand_reason"], "unrecognized_global_setup")
+        # Every project depends on a setup project: its specs' closures become shared.
+        self.commit({"tests/dynamic.spec.ts": "test('five'\n"})
+        self.observe("with-setup", FAKE_SETUP_PROJECTS="api")
+        self.commit({"tests/b.spec.ts": "import { label } from './helpers';\ntest('three'\n// edited\n"})
+        report = self.observe("setup-edit", "with-setup", FAKE_SETUP_PROJECTS="api")
+        self.assertEqual(report["expand_reason"], "shared_input_changed")
+
+    def test_unresolved_setup_project_expands_the_plan_and_cannot_supply_a_baseline(self):
+        self.observe("base")
+        for name, old in (("cold", None), ("warm", "base")):
+            with self.subTest(name):
+                report = self.observe(name, old, FAKE_SETUP_PROJECTS="api")
+                self.assertEqual(report["expand_reason"], "unresolved_setup_import")
+                self.assertEqual(len(report["selected"]), report["observed"])
+                self.assertTrue(report["complete"])
+                self.assertFalse((self.work / name / "baseline.json").exists())
+
+    def test_explicit_ownership_does_not_make_global_setup_dependencies_local(self):
+        self.commit({"scope.json": json.dumps({"schema": 2, "inputs": {"tests/seed.ts": ["tests/c.spec.ts"]}})})
+        self.observe("base", FAKE_GLOBAL_SETUP="tests/global-setup.ts")
+        self.commit({"tests/seed.ts": "export const seed = () => 2;\n"})
+        report = self.observe("edited", "base", FAKE_GLOBAL_SETUP="tests/global-setup.ts")
+        self.assertEqual(report["expand_reason"], "shared_input_changed")
+        self.assertEqual(len(report["selected"]), report["observed"])
+
+    def test_absolute_config_options_allow_a_bounded_plan(self):
+        config = self.root / "playwright.config.ts"
+        alias = self.work / "app-alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        for index, runner_args in enumerate(
+            (("-c", config), ("--config", config), (f"--config={alias / config.name}",))
+        ):
+            with self.subTest(runner_args):
+                baseline = f"config-{index}"
+                self.observe(baseline, runner_args=runner_args)
+                report, groups = self.selected_groups(f"same-{index}", baseline, runner_args=runner_args)
+                self.assertEqual((report["expand_reason"], groups), (None, self.ALWAYS))
 
 
 class NeverBlocksTheNativeRun(unittest.TestCase):
@@ -486,7 +580,8 @@ const test = {id: 'a', parent: {project: () => ({name: 'p'})}, location: {file: 
   results: [{workerIndex: 0, status: 'passed'}]};
 const reporter = new Reporter();
 if (reporter.printsToStdio() !== false) throw new Error('claims stdio');
-reporter.onBegin({version: '1.64.1', maxFailures: 0}, {allTests: () => [test]});
+reporter.onBegin({version: '1.64.1', maxFailures: 0, configFile: process.cwd() + '/playwright.config.ts',
+  globalSetup: null, globalTeardown: null, projects: [{name: 'p', dependencies: []}]}, {allTests: () => [test]});
 reporter.onError(new Error('x'));
 reporter.onEnd({status: 'passed'});
 reporter.onBegin(null, null);
@@ -605,8 +700,8 @@ class NativeReceipts(unittest.TestCase):
         case = '<testcase classname="Mobile" name="launch">{}</testcase>'
         for marker in ("<skipped/>", "<flakyFailure/>", "<rerunFailure/>"):
             path.write_text("<testsuite>" + case.format(marker) + "</testsuite>")
-            cases, _, _ = junit(self.root, ["first.xml"])
-            self.assertEqual(list(cases.values()), [{"group": "Mobile", "outcome": "non_reusable"}])
+            cases, *_ = junit(self.root, ["first.xml"])
+            self.assertEqual(list(cases.values()), [{"group": "Mobile", "outcome": "non_reusable", "project": None}])
         with self.assertRaises(ValueError):
             junit(self.root, ["first.xml", "second.xml"])
         for body in (case.format("") * 2, "<error/>", '<testsuite tests="1"/>'):
@@ -620,8 +715,8 @@ class NativeReceipts(unittest.TestCase):
                 '<testsuites xmlns="urn:junit" tests="1"><testsuite name="Device" tests="1">'
                 '<testcase name="launch"/></testsuite></testsuites>'
             )
-        cases, _, _ = junit(self.root, ["one.xml", "two.xml"])
-        self.assertEqual(list(cases.values()), [{"group": "Device", "outcome": "passed"}] * 2)
+        cases, *_ = junit(self.root, ["one.xml", "two.xml"])
+        self.assertEqual(list(cases.values()), [{"group": "Device", "outcome": "passed", "project": None}] * 2)
 
     @staticmethod
     def playwright_case(
@@ -646,6 +741,9 @@ class NativeReceipts(unittest.TestCase):
                     "status": status,
                     "globalError": False,
                     "maxFailures": max_failures,
+                    "configFile": None,
+                    "globalSetup": [],
+                    "setupProjects": [],
                     "cases": cases,
                 }
             )
@@ -659,14 +757,25 @@ class NativeReceipts(unittest.TestCase):
             case("project-one-1", attempts=["failed", "passed"], outcome="flaky"),
             case("project-two-0", expected="failed", attempts=["failed"]),
         ]
-        found, version, identities = self.receipt(cases)
+        found, version, identities, _ = self.receipt(cases)
         self.assertCountEqual([v["outcome"] for v in found.values()], ["passed", "non_reusable", "non_reusable"])
         self.assertEqual(version, "1.64.1")
         self.assertCountEqual(
             [i["title_path"][-1] for i in identities.values()], ["project-one-0", "project-one-1", "project-two-0"]
         )
         (self.root / "playwright.json").write_text(
-            json.dumps({"version": "1", "status": "passed", "globalError": True, "maxFailures": 0, "cases": cases})
+            json.dumps(
+                {
+                    "version": "1",
+                    "status": "passed",
+                    "globalError": True,
+                    "maxFailures": 0,
+                    "configFile": None,
+                    "globalSetup": [],
+                    "setupProjects": [],
+                    "cases": cases,
+                }
+            )
         )
         with self.assertRaises(ValueError):
             playwright(self.root)
@@ -680,7 +789,7 @@ class NativeReceipts(unittest.TestCase):
             case("three", attempts=["notRun", "notRun"], outcome="skipped"),
             case("four", attempts=["notRun", "notRun"], outcome="skipped"),
         ]
-        found, _, _ = self.receipt([*serial, case("other", group="b.spec.ts")], status="failed")
+        found, *_ = self.receipt([*serial, case("other", group="b.spec.ts")], status="failed")
         self.assertEqual(
             sorted(v["outcome"] for v in found.values()), ["failed", "non_reusable", "not_run", "not_run", "passed"]
         )
@@ -701,8 +810,8 @@ class NativeReceipts(unittest.TestCase):
             self.receipt([failed, case("later", attempts=[], outcome="skipped")], status="failed")
         with self.assertRaises(ObservationError):
             self.receipt([failed, case("other", group="b.spec.ts")], status="failed", max_failures=1)
-        found, _, _ = self.receipt([failed, case("other", group="b.spec.ts")], status="failed", max_failures=5)
+        found, *_ = self.receipt([failed, case("other", group="b.spec.ts")], status="failed", max_failures=5)
         self.assertEqual(len(found), 2)
         # A declared skip has no attempts and is never reusable.
-        found, _, _ = self.receipt([case("skip", expected="skipped", attempts=[], outcome="skipped")])
+        found, *_ = self.receipt([case("skip", expected="skipped", attempts=[], outcome="skipped")])
         self.assertEqual([v["outcome"] for v in found.values()], ["non_reusable"])

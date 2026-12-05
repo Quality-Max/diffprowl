@@ -2,7 +2,9 @@
 
 Test support only. Each `test('<title>'` line of a tracked `*.spec.ts` file becomes
 one case per project. FAKE_FAIL lists `<spec>:<title>` pairs that fail.
-`--project=<name>` narrows the projects, like Playwright.
+`--project=<name>` narrows the projects, like Playwright. The receipt names
+`playwright.config.ts` when it exists, and FAKE_GLOBAL_SETUP and FAKE_SETUP_PROJECTS
+(comma-separated) stand in for what Playwright reports about setup code.
 """
 
 import json
@@ -43,6 +45,9 @@ def main(argv):
             "status": "failed" if failed else "passed",
             "globalError": False,
             "maxFailures": 0,
+            "configFile": "playwright.config.ts" if pathlib.Path("playwright.config.ts").exists() else None,
+            "globalSetup": list(filter(None, os.environ.get("FAKE_GLOBAL_SETUP", "").split(","))),
+            "setupProjects": list(filter(None, os.environ.get("FAKE_SETUP_PROJECTS", "").split(","))),
             "cases": cases,
         }
         pathlib.Path(results, "playwright.json").write_text(json.dumps(receipt))

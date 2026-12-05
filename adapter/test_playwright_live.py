@@ -66,7 +66,7 @@ class PlaywrightBrowser(unittest.TestCase):
                         "--",
                         "node_modules/.bin/playwright",
                         "test",
-                        "--config=repeated.config.cjs",
+                        f"--config={root.resolve() / 'repeated.config.cjs'}",
                         "--workers=1",
                     ],
                     cwd=root,
@@ -207,3 +207,114 @@ class PlaywrightRunShapes(unittest.TestCase):
         self.assertTrue(report["complete"])
         self.assertIn("5 passed", native.stdout)
         self.assertIn("5 passed", observed.stdout)
+
+
+FIXTURE = ROOT / "examples/e2e/stack"
+STACK = {"image:app-a": "sha256:a1", "image:app-b": "sha256:b1"}
+ALL_SPECS = sorted(f"tests/{p.name}" for p in (FIXTURE / "tests").glob("*.spec.ts"))
+
+
+@unittest.skipUnless(os.environ.get("DIFFPROWL_PLAYWRIGHT_MODULES"), "requires a local Playwright installation")
+class ComposeStackSuite(unittest.TestCase):
+    """The synthetic Compose-stack fixture observed with the real runner."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.root = self.work / "app"
+        shutil.copytree(FIXTURE, self.root, ignore=shutil.ignore_patterns("node_modules", "test-results"))
+        (self.root / "node_modules").symlink_to(Path(os.environ["DIFFPROWL_PLAYWRIGHT_MODULES"]).resolve())
+        self.stack = self.work / "stack.json"
+        self.stack.write_text(json.dumps(STACK))
+        # A Saturday: the weekday batch is skipped at collection time.
+        self.env = {**os.environ, "FIXTURE_STACK": str(self.stack), "FIXTURE_TODAY": "2026-12-05", "CI": "1"}
+        git(self.root, "init", "-q")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-qm", "fixture")
+
+    def commit(self, files):
+        for name, text in files.items():
+            (self.root / name).write_text(text)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "change")
+
+    def edit(self, name, line):
+        self.commit({name: (self.root / name).read_text() + line})
+
+    def observe(self, name, baseline=None, args=(), runner=(), stack=None, **env):
+        output = self.work / name
+        identities = self.work / f"{name}.names.json"
+        stack_file = self.stack
+        if stack is not None:
+            stack_file = self.work / f"{name}.stack.json"
+            stack_file.write_text(json.dumps(stack))
+        options = ["--scope", "scope.json", "--output", output, "--runtime-id", "bundled-chromium"]
+        options += ["--external-inputs", stack_file, "--identities", identities, *args]
+        if baseline:
+            options += ["--baseline", self.work / baseline / "baseline.json"]
+        result = subprocess.run(
+            [ROOT / "target/debug/diffprowl", "observe", "playwright", *options]
+            + ["--", "node_modules/.bin/playwright", "test", *runner],
+            cwd=self.root,
+            env={**self.env, "FIXTURE_STACK": str(stack_file), **env},
+            capture_output=True,
+            text=True,
+        )
+        report = json.loads((output / "report.json").read_text())
+        names = json.loads(identities.read_text()) if identities.exists() else {}
+        report["_code"] = result.returncode
+        report["_groups"] = sorted({names[n]["group"] for n in report["selected"] if n in names})
+        report["_names"] = names
+        return report
+
+    def only_changed(self, ref="HEAD~1"):
+        """Spec files Playwright's own --only-changed selects: the independent oracle."""
+        result = subprocess.run(
+            ["node_modules/.bin/playwright", "test", "--list", f"--only-changed={ref}", "--reporter=json"],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        suites = json.loads(result.stdout).get("suites", [])
+        return sorted({"tests/" + s["file"] if not s["file"].startswith("tests/") else s["file"] for s in suites})
+
+    def test_helper_edits_select_their_importers_and_cover_playwrights_only_changed(self):
+        base = self.observe("base")
+        self.assertEqual((base["_code"], base["complete"], base["observed"]), (0, True, 20))
+        same = self.observe("same", "base")
+        self.assertEqual((same["expand_reason"], same["unresolved_imports"]), (None, {}))
+        always = same["_groups"]
+        for edited, importers in [
+            (
+                "tests/b-helpers.ts",
+                ["tests/b-api-checkout.spec.ts", "tests/b-ui-cross.spec.ts", "tests/b-ui-search.spec.ts"],
+            ),
+            (
+                "tests/cycle-b.ts",
+                ["tests/a-api-orders.spec.ts", "tests/a-api-reports.spec.ts"]
+                + ["tests/a-ui-cart.spec.ts", "tests/a-ui-login.spec.ts", "tests/b-ui-cross.spec.ts"],
+            ),
+            ("tests/shared.ts", [s for s in ALL_SPECS if s != "tests/b-api-legacy.spec.ts"]),
+            ("tests/a-api-orders.spec.ts", ["tests/a-api-orders.spec.ts"]),
+        ]:
+            with self.subTest(edited):
+                self.edit(edited, "\n// edited\n")
+                report = self.observe(edited.replace("/", "-"), "base")
+                self.assertEqual((report["expand_reason"], report["complete"]), (None, True))
+                self.assertEqual(report["_groups"], sorted(set(importers) | set(always)))
+                oracle = self.only_changed()
+                self.assertTrue(set(oracle) <= set(report["_groups"]), (oracle, report["_groups"]))
+                git(self.root, "revert", "--no-edit", "HEAD")
+
+    def test_configuration_and_global_setup_closures_stay_shared(self):
+        self.observe("base")
+        for edited in ["tests/tier.ts", "tests/setup-support.ts", "tests/notes.md"]:
+            with self.subTest(edited):
+                self.edit(edited, "\n// edited\n")
+                self.assertEqual(
+                    self.observe(edited.replace("/", "-"), "base")["expand_reason"], "shared_input_changed"
+                )
+                git(self.root, "revert", "--no-edit", "HEAD")
