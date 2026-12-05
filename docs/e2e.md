@@ -152,13 +152,17 @@ in `external_inputs` in the report. Values are hashed before they reach any arti
 Names are not special-cased: a component can publish one digest per area with
 names such as `api:billing`. The same mechanism covers those finer keys.
 
+The observer reads the external input file again after the native command exits.
+If the values changed or the file can no longer be read or validated, the
+observation records `inputs_changed_during_run` and writes no baseline.
+
 In a schema 2 scope, consumer lists in `inputs` and `external` hold glob patterns
 over spec paths: `**` crosses directories, `*` and `?` do not. Patterns resolve
 against the observed inventory, and `baseline.json` records the resolved
 dependencies of each case. A pattern that matches no spec gives `unknown_consumer`,
 is listed in `unmatched_consumers`, and no baseline is written. A schema 2 scope
 rejects keys this observer does not know, so an older observer never half-applies
-a newer scope. Schema 1 scopes keep exact group names.
+a newer scope. Schema 1 scopes keep exact group names and reject the `external` key.
 
 Use an immutable, nonsecret runtime identity covering the runner and driver versions,
 device/OS or browser build, app build, backend/fixture revision, and any external

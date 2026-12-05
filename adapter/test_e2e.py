@@ -134,6 +134,14 @@ class ExternalInputs(FakePlaywrightRepository):
         report = self.observe("future", external=self.STACK)
         self.assertEqual((report["_code"], report["pre_run_problem"]), (0, "unknown scope key"))
 
+    def test_schema_one_rejects_external_consumer_declarations(self):
+        scope = {"schema": 1, "inputs": {}, "external": {"image:app-a": []}}
+        self.commit({"scope.json": json.dumps(scope)})
+        report = self.observe("legacy", external=self.STACK)
+        self.assertEqual((report["_code"], report["pre_run_problem"]), (0, "external inputs require scope schema 2"))
+        self.assertEqual(report["expand_reason"], "observer_unavailable")
+        self.assertFalse((self.work / "legacy/baseline.json").exists())
+
 
 class MobileObservation(unittest.TestCase):
     def setUp(self):
@@ -158,6 +166,12 @@ for group in ('One', 'Two'):
         SubElement(case, 'failure')
 if os.environ.get('MUTATE'):
     Path('one').write_text('changed during the run')
+if 'CHANGE_EXTERNAL' in os.environ:
+    external = Path('../external.json')
+    if os.environ['CHANGE_EXTERNAL']:
+        external.write_text(os.environ['CHANGE_EXTERNAL'])
+    else:
+        external.unlink()
 if os.environ.get('REPORT') != 'missing':
     ElementTree(suite).write(Path(os.environ['DIFFPROWL_RESULTS_DIR']) / 'tests.xml')
 sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
@@ -299,6 +313,24 @@ sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
         _, report = self.observe("hidden", "base")
         self.assertEqual(report["expand_reason"], "unverified_inputs")
         self.assertFalse((self.artifacts / "hidden/baseline.json").exists())
+
+    def test_external_input_file_is_rechecked_after_the_native_run(self):
+        scope = self.root / "scope.json"
+        scope.write_text(json.dumps({**json.loads(scope.read_text()), "schema": 2, "external": {"image:app": ["One"]}}))
+        self.commit()
+        external = self.root.parent / "external.json"
+        initial = '{"image:app":"version-one"}'
+        external.write_text(initial)
+        extra = ("--external-inputs", external)
+        self.assertEqual(self.observe("base", extra=extra)[1]["expand_reason"], "no_baseline")
+        for name, value in (("changed", '{"image:app":"version-two"}'), ("invalid", "{"), ("removed", "")):
+            with self.subTest(name=name):
+                external.write_text(initial)
+                code, report = self.observe(name, "base", extra=extra, CHANGE_EXTERNAL=value)
+                self.assertEqual((code, report["complete"], report["planned_before_run"]), (0, False, []))
+                self.assertEqual(report["expand_reason"], "inputs_changed_during_run")
+                self.assertEqual(len(report["selected"]), 2)
+                self.assertFalse((self.artifacts / name / "baseline.json").exists())
 
     def test_declared_runner_failure_code_requires_a_matching_failure(self):
         scope = self.root / "scope.json"

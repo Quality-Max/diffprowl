@@ -268,7 +268,9 @@ def read_scope(path, runner):
     if scope["schema"] == 2 and scope.keys() - SCOPE_KEYS:
         # A newer scope must not be half-understood by an older observer.
         raise ObservationError("unknown scope key")
-    external = scope.get("external", {}) if scope["schema"] == 2 else {}
+    if scope["schema"] == 1 and "external" in scope:
+        raise ObservationError("external inputs require scope schema 2")
+    external = scope.get("external", {})
     if not isinstance(external, dict) or not all(isinstance(n, str) and EXTERNAL_NAME.match(n) for n in external):
         raise ObservationError("invalid external input names")
     for name, groups in [*scope["inputs"].items(), *external.items()]:
@@ -366,15 +368,20 @@ def prepare(args, command, state):
     }
     engine_digest = hashlib.sha256(args.engine.read_bytes()).hexdigest()
 
-    def current():
+    def current(external_values=None):
+        if external_values is None:
+            try:
+                external_values = read_external(args.external_inputs)
+            except ObservationError:
+                return None, None, False
         try:
-            return snapshot(state.scope, engine_digest, args.runner, command, args.runtime_id, external)
+            return snapshot(state.scope, engine_digest, args.runner, command, args.runtime_id, external_values)
         except (OSError, subprocess.SubprocessError):
             return None, None, False
 
     state.current = current
     started = time.monotonic()
-    state.inputs, state.commit, state.reusable = current()
+    state.inputs, state.commit, state.reusable = current(external)
     state.old, state.reason = (
         read_baseline(args.baseline, state.commit, args.runner) if state.commit else (None, "unverified_inputs")
     )
