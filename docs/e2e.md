@@ -167,6 +167,46 @@ configuration stay shared unless the application lists them. A listed file that 
 spec closure or the setup closure reaches is not inert: the closure wins, and the
 report names the file in `inert_overridden`.
 
+### Narrowed invocations, environment and inventory drift
+
+A full baseline can plan a narrowed run of the same configuration. The observer
+splits a `playwright test` command into selection-only options (`--project`,
+`--grep`/`-g`, `--grep-invert`, `--only-changed`, `--last-failed`, `--test-list`,
+`--test-list-invert`, `--shard` and positional file filters) and everything else.
+Only the rest of the command is fingerprinted. Options that can change behaviour,
+such as `--config`, `--workers`, `--retries` or `--reporter`, stay in the
+fingerprint. The observer recognizes the Playwright executable, the supported
+`npx playwright` and `npm exec -- playwright` forms, and `node` with the installed
+Playwright CLI script. It keeps the whole command in the fingerprint when it
+encounters an unknown option or a wrapper script. A narrowed run lists
+`narrowed: ["argv"]`, ignores
+baseline cases it did not collect, and never writes a baseline.
+
+Declare environment variables that matter in the scope:
+
+```json
+"environment": {"E2E_TIER": "selection", "E2E_SMOKE_SPECS": "selection", "FEATURE_FLAGS": "behaviour"}
+```
+
+A `behaviour` variable's value is part of the shared fingerprint, so changing it
+expands with `shared_changes.components: ["environment"]`. A non-empty `selection`
+variable marks the run as narrowed (`narrowed: ["environment"]`); leave it unset in
+full runs. Values are never written to any artifact, and the environment has no
+fingerprint of its own: a report names it only as the component left over when
+everything else matches. Undeclared variables are not observed at all, so do not
+leave a variable that changes behaviour undeclared.
+
+Inventory changes are classified per case. A case missing from the baseline is
+selected with reason `new_case`. In a full run, a baseline case that is no longer
+collected is explained when its spec file is gone or changed, or when a new case
+appeared for the same project and spec, as when a title carries a date computed at
+collection time. Any other missing case expands with `collection_changed`
+and prevents the run from writing a replacement baseline.
+`new_cases` counts new cases. When the shared fingerprint changes,
+`shared_changes` names the components that differ (`command`, `scope`, `runtime`,
+`platform`, `engine`, `files`, `external`, or `environment`) and up to 50 changed
+shared file paths.
+
 ### Inputs outside the repository
 
 A system under test that runs from container images, or any other input outside
@@ -306,7 +346,7 @@ expand the plan. An incomplete report has `complete: false` and
 `omitted_failures: null`. Check these fields independently of the native exit
 status. The normal CI gate still receives the runner's status. Selection counts
 measure cases. The timing fields record planning and full-suite execution separately.
-This is report schema 2 and baseline schema 5. An older baseline is not
+This is report schema 2 and baseline schema 6. An older baseline is not
 reinterpreted; it gives `baseline_schema_unsupported`. Plans use planner schema 3.
 
 [Playwright reporter API](https://playwright.dev/docs/api/class-reporter) ·

@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from e2e import ObservationError, junit, playwright
+from e2e import ObservationError, classify_command, junit, playwright
 
 ENGINE = Path(__file__).resolve().parents[1] / "target/debug/diffprowl"
 FAKE_PLAYWRIGHT = Path(__file__).with_name("fake_playwright.py")
@@ -39,6 +39,11 @@ class FakePlaywrightRepository(unittest.TestCase):
         self.root.mkdir()
         # An installed package, ignored by Git like a real node_modules.
         (self.root / "node_modules/@playwright/test").mkdir(parents=True)
+        shim = self.root / "node_modules/.bin/playwright"
+        shim.parent.mkdir()
+        # `playwright test ARGS` runs the fake runner with ARGS.
+        shim.write_text(f'#!/bin/sh\nshift\nexec "{sys.executable}" "{FAKE_PLAYWRIGHT}" "$@"\n')
+        shim.chmod(0o755)
         self.write({".gitignore": "node_modules\n"})
         self.write(self.FILES)
         self.write({"scope.json": json.dumps(self.SCOPE)})
@@ -67,7 +72,7 @@ class FakePlaywrightRepository(unittest.TestCase):
             stack.write_text(json.dumps(external))
             options += ["--external-inputs", stack]
         result = subprocess.run(
-            [ENGINE, "observe", "playwright", *options, "--", sys.executable, FAKE_PLAYWRIGHT, *runner_args],
+            [ENGINE, "observe", "playwright", *options, "--", "node_modules/.bin/playwright", "test", *runner_args],
             cwd=self.root,
             env={**os.environ, **env},
             capture_output=True,
@@ -490,6 +495,135 @@ class InertFiles(FakePlaywrightRepository):
         self.observe("base")
         self.commit({".github/workflows/e2e.yml": "on: [push, pull_request]\n"})
         self.assertEqual(self.observe("workflow", "base")["expand_reason"], "shared_input_changed")
+
+
+class PlaywrightCommands(unittest.TestCase):
+    def test_only_supported_launchers_allow_narrowing(self):
+        for launcher in (
+            ["playwright"],
+            ["node_modules/.bin/playwright"],
+            ["npx", "playwright"],
+            ["npx", "--no-install", "playwright"],
+            ["npm", "exec", "--", "playwright"],
+            ["node", "/app/node_modules/playwright/cli.js"],
+            ["node", "node_modules/@playwright/test/cli.js"],
+        ):
+            with self.subTest(launcher):
+                command = [*launcher, "test", "--workers=2", "--project=ui"]
+                self.assertEqual(classify_command("playwright", command), (command[:-1], True))
+
+        for launcher in (
+            ["python", "wrapper.py", "playwright"],
+            ["node", "scripts/cli.js"],
+            ["scripts/cli.js"],
+            ["scripts/playwright"],
+            ["node", "wrapper.js", "node_modules/playwright/cli.js"],
+        ):
+            with self.subTest(launcher):
+                command = [*launcher, "test", "--project=ui"]
+                self.assertEqual(classify_command("playwright", command), (command, False))
+
+    def test_a_missing_selection_value_does_not_consume_a_behaviour_option(self):
+        command = ["playwright", "test", "--project", "--workers=2"]
+        self.assertEqual(classify_command("playwright", command), (command, False))
+
+
+class NarrowedInvocations(FakePlaywrightRepository):
+    FILES = {
+        "tests/a.spec.ts": "test('due before {date}'\ntest('smoke opens'\n",
+        "tests/b.spec.ts": "test('three'\n",
+        "tests/data.txt": "read through fs\n",
+    }
+    SCOPE = {"schema": 2, "inputs": {}, "environment": {"TIER": "selection", "LOCALE": "behaviour"}}
+
+    def setUp(self):
+        super().setUp()
+        self.base = self.observe("base")
+        self.assertEqual((self.base["observed"], self.base["expand_reason"]), (6, "no_baseline"))
+
+    def test_a_full_baseline_plans_project_and_grep_narrowed_runs(self):
+        for name, runner_args, env, observed, narrowed in [
+            ("projects", ["--project=ui"], {}, 3, ["argv"]),
+            ("grep", ["--grep=smoke"], {}, 2, ["argv"]),
+            ("files", ["tests/b.spec.ts"], {}, 6, ["argv"]),
+            ("tier", [], {"TIER": "smoke"}, 6, ["environment"]),
+        ]:
+            with self.subTest(name):
+                report = self.observe(name, "base", runner_args=runner_args, **env)
+                self.assertEqual(
+                    (report["expand_reason"], report["narrowed"], report["observed"], report["selected"]),
+                    (None, narrowed, observed, []),
+                )
+                # A partial inventory never becomes a baseline.
+                self.assertFalse((self.work / name / "baseline.json").exists())
+
+    def test_declared_behaviour_changes_expand_and_undeclared_variables_change_nothing(self):
+        report = self.observe("unrelated", "base", UNRELATED="flipped")
+        self.assertEqual((report["expand_reason"], report["selected"]), (None, []))
+        report = self.observe("locale", "base", LOCALE="de")
+        self.assertEqual(report["expand_reason"], "shared_input_changed")
+        self.assertEqual(report["shared_changes"]["components"], ["environment"])
+        self.assertNotIn('"de"', (self.work / "locale/report.json").read_text())
+        for name, runner_args in [("workers", ["--workers=2"]), ("unknown", ["--project=ui", "--frobnicate"])]:
+            with self.subTest(name):
+                report = self.observe(name, "base", runner_args=runner_args)
+                self.assertEqual(report["expand_reason"], "shared_input_changed")
+                self.assertEqual((report["shared_changes"]["components"], report["narrowed"]), (["command"], []))
+
+    def test_a_shared_file_change_is_named(self):
+        self.commit({"tests/data.txt": "changed\n"})
+        report = self.observe("data", "base")
+        self.assertEqual(report["expand_reason"], "shared_input_changed")
+        self.assertEqual(
+            report["shared_changes"], {"components": ["files"], "files": ["tests/data.txt"], "files_changed": 1}
+        )
+
+    def test_a_shared_file_mode_change_is_named(self):
+        data = self.root / "tests/data.txt"
+        data.chmod(data.stat().st_mode | stat.S_IXUSR)
+        git_in(self.root, "update-index", "--chmod=+x", "tests/data.txt")
+        git_in(self.root, "commit", "-qm", "make data executable")
+        report = self.observe("executable", "base")
+        self.assertEqual(report["expand_reason"], "shared_input_changed")
+        self.assertEqual(
+            report["shared_changes"], {"components": ["files"], "files": ["tests/data.txt"], "files_changed": 1}
+        )
+
+    def test_narrowed_runs_keep_absent_setup_projects_shared(self):
+        self.observe("setup", FAKE_SETUP_PROJECTS="api")
+        observe_ui = {"runner_args": ["--project=ui"], "FAKE_SETUP_PROJECTS": "api"}
+        same = self.observe("same", "setup", **observe_ui)
+        self.assertEqual((same["expand_reason"], same["observed"], same["selected"]), (None, 3, []))
+        self.commit({"tests/b.spec.ts": "test('changed'\n"})
+        edited = self.observe("setup-edit", "setup", **observe_ui)
+        self.assertEqual(edited["expand_reason"], "shared_input_changed")
+        self.assertEqual(edited["shared_changes"]["files"], ["tests/b.spec.ts"])
+
+    def test_new_and_renamed_cases_are_selected_without_expanding(self):
+        self.commit({"tests/c.spec.ts": "test('four'\n"})
+        report = self.observe("added", "base")
+        self.assertEqual((report["expand_reason"], report["new_cases"]), (None, 2))
+        self.assertEqual(report["selected_by_reason"], {"new_case": 2})
+        # The calendar moves: a dated title changes with no commit.
+        git_in(self.root, "revert", "--no-edit", "HEAD")
+        report = self.observe("calendar", "base", FAKE_DATE="2027-10-31")
+        self.assertEqual((report["expand_reason"], report["new_cases"], len(report["selected"])), (None, 2, 2))
+
+    def test_cases_that_vanish_without_a_source_change_or_narrowing_expand(self):
+        report = self.observe("vanished", "base", FAKE_PROJECTS="ui")
+        self.assertEqual((report["expand_reason"], report["observed"]), ("collection_changed", 3))
+        self.assertIsNotNone(report["planned_before_run"])
+
+    def test_an_unchanged_spec_that_vanishes_cannot_replace_the_baseline(self):
+        report = self.observe("lost-spec", "base", FAKE_OMIT_SPEC="tests/b.spec.ts")
+        self.assertEqual((report["expand_reason"], report["observed"]), ("collection_changed", 4))
+        self.assertFalse((self.work / "lost-spec/baseline.json").exists())
+
+    def test_a_deleted_spec_explains_its_missing_cases(self):
+        (self.root / "tests/b.spec.ts").unlink()
+        self.commit()
+        report = self.observe("deleted-spec", "base")
+        self.assertEqual((report["expand_reason"], report["observed"]), (None, 4))
 
 
 class NeverBlocksTheNativeRun(unittest.TestCase):

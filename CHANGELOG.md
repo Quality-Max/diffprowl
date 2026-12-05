@@ -31,6 +31,12 @@ consumers pin; see `build.json` in each release for the producing workflow run.
 - An explicit `inert` glob list in schema 2 scopes removes reviewed files from the shared
   fingerprint. No defaults; a closure reaching a listed file wins and is reported in
   `inert_overridden`. E2E baseline schema 5.
+- Selection-only `playwright test` options (`--project`, `--grep`, `--only-changed`,
+  `--test-list`, `--shard`, file filters) leave the fingerprint, so a full baseline plans
+  narrowed runs. Unknown options fail closed. Declared `environment` variables are
+  `behaviour` (fingerprinted, never written) or `selection` (narrowing). Inventory changes
+  are classified per case (`new_case`, explained removals), and `shared_changes` names
+  what changed in the shared fingerprint. E2E baseline schema 6.
 
 ## [0.2.0-rc.2]
 

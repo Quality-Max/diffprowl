@@ -329,3 +329,24 @@ class ComposeStackSuite(unittest.TestCase):
         self.edit("scripts/report/format.ts", "\n// edited\n")
         report = self.observe("format", "base")
         self.assertEqual(report["_groups"], sorted({*same["_groups"], "tests/b-api-legacy.spec.ts"}))
+
+    def test_narrowed_invocations_environment_and_calendar_drift(self):
+        base = self.observe("base")
+        same = self.observe("same", "base")
+        names = base["_names"]
+        projects = self.observe("projects", "base", runner=["--project=a-ui", "--project=b-api"])
+        in_projects = {n for n in names if names[n]["project"] in {"a-ui", "b-api"}}
+        self.assertEqual((projects["expand_reason"], projects["narrowed"]), (None, ["argv"]))
+        self.assertEqual(
+            (projects["observed"], set(projects["selected"])), (len(in_projects), set(same["selected"]) & in_projects)
+        )
+        smoke = self.observe("smoke", "base", FIXTURE_TIER="smoke", FIXTURE_SMOKE_SPECS="b-ui-search")
+        self.assertEqual((smoke["expand_reason"], smoke["narrowed"], smoke["observed"]), (None, ["environment"], 5))
+        unrelated = self.observe("unrelated", "base", FIXTURE_UNRELATED="flipped")
+        self.assertEqual((unrelated["expand_reason"], unrelated["selected"]), (None, same["selected"]))
+        locale = self.observe("locale", "base", FIXTURE_LOCALE="de")
+        self.assertEqual(locale["expand_reason"], "shared_input_changed")
+        self.assertEqual(locale["shared_changes"]["components"], ["environment"])
+        # Past the March switch the dated title names October: one new case, no expansion.
+        drift = self.observe("calendar", "base", FIXTURE_TODAY="2027-03-29")
+        self.assertEqual((drift["expand_reason"], drift["new_cases"]), (None, 1))
