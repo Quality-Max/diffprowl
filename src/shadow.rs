@@ -1,7 +1,15 @@
 //! Conservative planning for externally collected, real-workflow evidence.
 use crate::Result;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+// Absent fields default to None. A supplied field keeps its presence even when null.
+fn present_time<'de, D>(deserializer: D) -> std::result::Result<Option<Option<u64>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -10,8 +18,12 @@ pub struct Baseline {
     pub symbols: BTreeMap<String, String>,
     pub tests: BTreeMap<String, TestEvidence>,
     /// Schema 3: Unix time at which this evidence was observed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observed_at: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present_time",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub observed_at: Option<Option<u64>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -30,11 +42,11 @@ pub struct Request {
     pub baseline: Option<Baseline>,
     /// Schema 3: Unix time of this request's observation. Supplied by the caller so
     /// that the same request always produces the same plan.
-    #[serde(default)]
-    pub observed_at: Option<u64>,
+    #[serde(default, deserialize_with = "present_time")]
+    pub observed_at: Option<Option<u64>>,
     /// Schema 3: maximum age in seconds of reusable evidence.
-    #[serde(default)]
-    pub max_evidence_age: Option<u64>,
+    #[serde(default, deserialize_with = "present_time")]
+    pub max_evidence_age: Option<Option<u64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,9 +150,9 @@ fn inventory_expansion(request: &Request, old: &Baseline) -> Option<ExpandReason
 /// known age and is treated as expired.
 fn expired(request: &Request, old: &Baseline) -> bool {
     match (
-        request.max_evidence_age,
-        request.observed_at,
-        old.observed_at,
+        request.max_evidence_age.flatten(),
+        request.observed_at.flatten(),
+        old.observed_at.flatten(),
     ) {
         (None, _, _) => false,
         (Some(max), Some(now), Some(then)) => now < then || now - then > max,
@@ -181,7 +193,7 @@ pub fn plan(request: Request) -> Result<Plan> {
     if timed && request.schema < 3 {
         return Err("observation times need shadow request schema 3".into());
     }
-    if request.max_evidence_age.is_some() && request.observed_at.is_none() {
+    if request.max_evidence_age.flatten().is_some() && request.observed_at.flatten().is_none() {
         return Err("a maximum evidence age needs the request's observation time".into());
     }
 

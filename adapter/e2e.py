@@ -14,7 +14,6 @@ import platform
 import re
 import subprocess
 import sys
-import tempfile
 import time
 import types
 import xml.etree.ElementTree as ET
@@ -47,9 +46,6 @@ BEHAVIOUR_FLAGS = {
 }  # fmt: skip
 
 EXTERNAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}\Z")
-# The engine creates this directory with a `pending` marker. Removing the marker
-# tells it the native command has been started, so it must never start it again.
-STATE_ENV = "DIFFPROWL_OBSERVER_STATE"
 # Playwright's own search order when no --config is given.
 DEFAULT_CONFIGS = [f"playwright.config.{ext}" for ext in ("ts", "js", "mts", "mjs", "cts", "cjs")]
 Tree = collections.namedtuple("Tree", "entries commit clean")
@@ -91,29 +87,24 @@ def classify_command(runner, command):
     Returns (behaviour, narrowed). Unknown options and unrecognized command shapes
     fail closed: the whole command is behaviour and nothing counts as narrowing.
     """
-    if runner != "playwright":
-        return list(command), False
-    start = next(
-        (
-            index + 2
-            for index, argument in enumerate(command[:-1])
-            if (Path(argument).name in {"playwright", "playwright.cmd"} or argument.endswith("/cli.js"))
-            and command[index + 1] == "test"
-        ),
-        None,
-    )
-    if start is None:
-        return list(command), False
-    behaviour, narrowed, index = list(command[:start]), False, start
-    rest = command[start:]
+    command = list(command)
+    if runner != "playwright" or "test" not in command:
+        return command, False
+    test = command.index("test")
+    if not is_playwright_launcher(command[:test]):
+        return command, False
+    behaviour, narrowed = command[: test + 1], False
+    rest = command[test + 1 :]
     index = 0
     while index < len(rest):
         argument = rest[index]
         option = argument.split("=", 1)[0] if argument.startswith("--") else argument
         has_value = "=" in argument and argument.startswith("--")
         follows = index + 1 < len(rest) and not rest[index + 1].startswith("-")
-        if argument == "--":
-            return list(command), False
+        if argument == "--" or (option in SELECTION_VALUE | BEHAVIOUR_VALUE and not (has_value or follows)):
+            return command, False
+        if has_value and option in SELECTION_FLAGS | BEHAVIOUR_FLAGS:
+            return command, False
         if option in SELECTION_VALUE:
             narrowed = True
             index += 1 if has_value else 2
@@ -132,7 +123,7 @@ def classify_command(runner, command):
             behaviour.append(argument)
             index += 1
         elif argument.startswith("-"):
-            return list(command), False
+            return command, False
         else:
             # A file or line filter.
             narrowed = True
@@ -140,22 +131,51 @@ def classify_command(runner, command):
     return behaviour, narrowed
 
 
+def is_playwright_launcher(launcher):
+    if not launcher:
+        return False
+    program, *args = launcher
+    executable = Path(program)
+    if not args:
+        return program in {"playwright", "playwright.cmd"} or executable.parts[-3:] in {
+            ("node_modules", ".bin", "playwright"),
+            ("node_modules", ".bin", "playwright.cmd"),
+        }
+    if executable.name in {"npx", "npx.cmd"}:
+        return args in (["playwright"], ["--no-install", "playwright"])
+    if executable.name in {"npm", "npm.cmd"}:
+        return args == ["exec", "--", "playwright"]
+    if executable.name in {"node", "node.exe"} and len(args) == 1:
+        parts = Path(args[0]).parts
+        return parts[-3:] == ("node_modules", "playwright", "cli.js") or parts[-4:] == (
+            "node_modules",
+            "@playwright",
+            "test",
+            "cli.js",
+        )
+    return False
+
+
 def playwright_config(command):
     """The configuration file a Playwright command loads, as a path from the Git root."""
     for index, argument in enumerate(command):
         if argument.startswith("--config="):
-            return os.path.normpath(argument.split("=", 1)[1])
+            config = argument.split("=", 1)[1]
+            break
         if argument in {"-c", "--config"} and index + 1 < len(command):
-            return os.path.normpath(command[index + 1])
-    return next((name for name in DEFAULT_CONFIGS if Path(name).is_file()), None)
+            config = command[index + 1]
+            break
+    else:
+        return next((name for name in DEFAULT_CONFIGS if Path(name).is_file()), None)
+    return os.path.relpath(os.path.realpath(config))
 
 
 def derive(state, groups, setup_groups, info, known_groups=frozenset()):
     """Typed inputs, shared fingerprint and per-group dependencies for one observed inventory.
 
     Each spec's tests depend on `closure:<spec>`, the fingerprint of every tracked
-    file its static import closure reaches. Files no closure reaches stay shared, as do
-    the closures of the configuration, global setup and teardown, and setup projects.
+    file its static import closure reaches. Unowned files outside those closures stay
+    shared unless listed as inert. Configuration and setup closures are always shared.
     """
     entries, scope = state.tree.entries if state.tree else {}, state.scope
     owners = scope["inputs"]
@@ -187,6 +207,8 @@ def derive(state, groups, setup_groups, info, known_groups=frozenset()):
             if group in setup_groups:
                 # Tests of other projects depend on a setup project: its closure is shared.
                 roots |= files
+                if problem:
+                    problems.add("unresolved_setup_import")
             symbols[f"closure:{group}"] = digest([sorted((name, entries[name]) for name in files), problem])
             if problem:
                 # Unobserved: no dependencies, so every plan selects its tests.
@@ -204,7 +226,7 @@ def derive(state, groups, setup_groups, info, known_groups=frozenset()):
     listed = {p for p in entries if any(pattern.match(p) for pattern in inert)}
     overridden = sorted(listed & (reached | roots))
     shared_files = {
-        p: v for p, v in entries.items() if p not in owners and (p in roots or (p not in reached and p not in listed))
+        p: v for p, v in entries.items() if p in roots or (p not in owners and p not in reached and p not in listed)
     }
     # Each component is fingerprinted separately so a report can name what changed.
     # Environment values are never fingerprinted alone: only inside `shared`.
@@ -226,7 +248,7 @@ def derive(state, groups, setup_groups, info, known_groups=frozenset()):
         problems=sorted(problems),
         inert_overridden=overridden,
         components=components,
-        shared_files={p: v[1] for p, v in shared_files.items()},
+        shared_files={p: digest(v) for p, v in shared_files.items()},
     )
 
 
@@ -296,13 +318,12 @@ def unexplained_removals(old, cases, inputs):
     """
     added = {(c["project"], c["group"]) for node, c in cases.items() if node not in old["cases"]}
     symbols, old_symbols = inputs["symbols"], old["evidence"]["symbols"]
-    groups = {c["group"] for c in cases.values()}
     unexplained = []
     for node, meta in old["cases"].items():
         if node in cases:
             continue
         key, closure = (meta["project"], meta["group"]), f"closure:{meta['group']}"
-        if meta["group"] not in groups or key in added or symbols.get(closure) != old_symbols.get(closure):
+        if key in added or symbols.get(closure) != old_symbols.get(closure):
             continue
         unexplained.append(node)
     return unexplained
@@ -485,7 +506,11 @@ def read_scope(path, runner):
     if scope["schema"] == 2 and scope.keys() - SCOPE_KEYS:
         # A newer scope must not be half-understood by an older observer.
         raise ObservationError("unknown scope key")
-    external = scope.get("external", {}) if scope["schema"] == 2 else {}
+    if scope["schema"] == 1 and "external" in scope:
+        raise ObservationError("external inputs require scope schema 2")
+    if scope["schema"] == 1 and "inert" in scope:
+        raise ObservationError("inert patterns require scope schema 2")
+    external = scope.get("external", {})
     if not isinstance(external, dict) or not all(isinstance(n, str) and EXTERNAL_NAME.match(n) for n in external):
         raise ObservationError("invalid external input names")
     for name, groups in [*scope["inputs"].items(), *external.items()]:
@@ -534,6 +559,10 @@ def relative(name):
     return bool(path.parts and not path.is_absolute() and ".." not in path.parts and path.as_posix() == name)
 
 
+def valid_observation_time(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
 def read_baseline(path, commit, runner):
     """Return (baseline, None) or (None, reason). Each reason names one distinct cause."""
     if path is None:
@@ -553,8 +582,8 @@ def read_baseline(path, commit, runner):
             raise ValueError("empty evidence")
         if not isinstance(old["cases"], dict) or not isinstance(old["unresolved"], list):
             raise ValueError("missing case metadata")
-        if type(old["evidence"].get("observed_at")) is not int:
-            raise ValueError("missing observation time")
+        if not valid_observation_time(old["evidence"].get("observed_at")):
+            raise ValueError("invalid observation time")
         if not isinstance(old["components"], dict) or not isinstance(old["shared_files"], dict):
             raise ValueError("missing case metadata")
         if not isinstance(old["version"], str) or old["runner"] != runner:
@@ -609,6 +638,10 @@ def prepare(args, command, state):
     except FileExistsError:
         raise ObservationError("use a new output directory") from None
     state.output = output
+    observed_at = args.observation_time if args.observation_time is not None else int(time.time())
+    if not valid_observation_time(observed_at):
+        raise ObservationError("observation time must be an unsigned 64-bit Unix timestamp")
+    state.observed_at = observed_at
     state.scope = read_scope(args.scope, args.runner)
     state.external_values = read_external(args.external_inputs)
     declared = state.scope.get("external", {})
@@ -618,7 +651,6 @@ def prepare(args, command, state):
     }
     state.engine_digest = hashlib.sha256(args.engine.read_bytes()).hexdigest()
     state.runner, state.command, state.runtime = args.runner, command, args.runtime_id
-    state.observed_at = args.observation_time if args.observation_time is not None else int(time.time())
     state.behaviour, narrowed_by_argv = classify_command(args.runner, command)
     declared_environment = state.scope.get("environment", {})
     state.environment = sorted(
@@ -695,15 +727,25 @@ def finish(args, state, directory, code, elapsed):
     reason, reusable = state.reason, state.reusable
     started = time.monotonic()
     groups = {case["group"] for case in cases.values()}
-    setup_groups = {c["group"] for c in cases.values() if c["project"] in info.get("setup_projects", ())}
+    setup_projects = info.get("setup_projects", ())
+    setup_groups = {c["group"] for c in cases.values() if c["project"] in setup_projects}
     # Consumer patterns resolve against the observed inventory; the baseline records the result.
-    known = {c["group"] for c in state.old["cases"].values()} if state.old else set()
+    known_cases = state.old["cases"].values() if state.old else ()
+    known = {c["group"] for c in known_cases}
+    if state.narrowed and state.tree:
+        setup_groups.update(
+            c["group"] for c in known_cases if c["project"] in setup_projects and c["group"] in state.tree.entries
+        )
     derived = derive(state, groups, setup_groups, info, known)
     inputs, dependencies, unmatched = derived.inputs, derived.dependencies, derived.unmatched
     unresolved, problems = derived.unresolved, derived.problems
     mapped = {group for group, keys in dependencies.items() if keys}
     plan, planned = {}, None
-    if state.current() != state.tree:
+    try:
+        external_unchanged = read_external(args.external_inputs) == state.external_values
+    except ObservationError:
+        external_unchanged = False
+    if state.current() != state.tree or not external_unchanged:
         reason, reusable = "inputs_changed_during_run", False
         complete = False
         receipt_problem = "source or input verification changed during execution"
@@ -718,17 +760,17 @@ def finish(args, state, directory, code, elapsed):
         )
     ):
         reason, reusable = "unknown_consumer", False
+    elif complete and problems:
+        reason, reusable = problems[0], False
     elif complete and not reason:
-        reason = problems[0] if problems else None
-        if not reason:
-            try:
-                request = {**inputs, "observed_at": state.observed_at}
-                if state.scope.get("max_evidence_age_hours") is not None:
-                    request["max_evidence_age"] = int(state.scope["max_evidence_age_hours"] * 3600)
-                plan = plan_shadow(request, state.old["evidence"], state.output, args.engine, schema=PLANNER_SCHEMA)
-                reason = plan.get("expand_reason") or plan.get("transport_fallback")
-            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-                reason = "planner_unavailable"
+        try:
+            request = {**inputs, "observed_at": state.observed_at}
+            if state.scope.get("max_evidence_age_hours") is not None:
+                request["max_evidence_age"] = int(state.scope["max_evidence_age_hours"] * 3600)
+            plan = plan_shadow(request, state.old["evidence"], state.output, args.engine, schema=PLANNER_SCHEMA)
+            reason = plan.get("expand_reason") or plan.get("transport_fallback")
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            reason = "planner_unavailable"
         if not reason:
             old_cases = state.old["cases"]
             new = sorted(cases.keys() - old_cases.keys())
@@ -743,7 +785,7 @@ def finish(args, state, directory, code, elapsed):
             if version != state.old["version"]:
                 reason = "runner_version_changed"
             elif not state.narrowed and unexplained_removals(state.old, cases, inputs):
-                reason = "collection_changed"
+                reason, reusable = "collection_changed", False
     planning_seconds = time.monotonic() - started
     if not complete and reason != "inputs_changed_during_run":
         reason = "incomplete_run"
@@ -877,33 +919,7 @@ def unobserved(args, state, code, elapsed):
         )
 
 
-def run_native(command, env):
-    """Start the command exactly once. Mirrors a POSIX shell for commands that cannot start."""
-    marker = os.environ.get(STATE_ENV)
-    if marker:
-        try:
-            os.unlink(Path(marker) / "pending")
-        except FileNotFoundError:
-            pass
-    started = time.monotonic()
-    try:
-        code = subprocess.run(command, env=env).returncode
-    except FileNotFoundError:
-        print("DiffProwl: the observed command was not found", file=sys.stderr)
-        code = 127
-    except OSError:
-        print("DiffProwl: the observed command could not be started", file=sys.stderr)
-        code = 126
-    elapsed = time.monotonic() - started
-    if marker:
-        try:
-            (Path(marker) / "exit").write_text(str(code))
-        except OSError:
-            pass
-    return code, elapsed
-
-
-def observe(args, command, problem=None):
+def observe(args, command, workspace, problem=None):
     state = types.SimpleNamespace(problem=problem, output=None, old=None, plan={})
     if problem and getattr(args, "output", None):
         try:
@@ -918,29 +934,22 @@ def observe(args, command, problem=None):
             state.problem = str(error)
         except Exception as error:  # noqa: BLE001 - the native run must still happen.
             state.problem = f"observer setup failed ({type(error).__name__})"
-    env = {key: value for key, value in os.environ.items() if key != STATE_ENV}
-    runner = getattr(args, "runner", None)
+    # Rust owns the runner. Signal that planning is finished, then wait for
+    # the normalized exit status and runtime before collecting its receipts.
+    if args.runner == "playwright":
+        (workspace / "playwright").touch()
+    (workspace / "ready").touch()
+    code_text, elapsed_text = sys.stdin.readline().split()
+    code, elapsed = int(code_text), float(elapsed_text)
     try:
-        directory = tempfile.TemporaryDirectory(prefix="diffprowl-results-")
-    except OSError:
-        directory = None
-    try:
-        if directory is not None:
-            env["DIFFPROWL_RESULTS_DIR"] = directory.name
-        if runner == "playwright":
-            env["DIFFPROWL_PLAYWRIGHT_REPORTER"] = str(Path(__file__).with_name("playwright_reporter.cjs"))
-        code, elapsed = run_native(command, env)
-        try:
-            if state.problem:
-                unobserved(args, state, code, elapsed)
-            else:
-                finish(args, state, directory and directory.name, code, elapsed)
-        except Exception as error:  # noqa: BLE001 - never replace the native status.
-            print(f"DiffProwl observation failed after the run ({type(error).__name__})", file=sys.stderr)
-    finally:
-        if directory is not None:
-            directory.cleanup()
-    return 128 - code if code < 0 else code
+        if state.problem:
+            unobserved(args, state, code, elapsed)
+        else:
+            finish(args, state, workspace / "results", code, elapsed)
+    except Exception as error:  # noqa: BLE001 - report the collector failure without changing the native status.
+        print(f"DiffProwl observation failed after the run ({type(error).__name__})", file=sys.stderr)
+        return 1
+    return 0
 
 
 class Parser(argparse.ArgumentParser):
@@ -949,7 +958,8 @@ class Parser(argparse.ArgumentParser):
 
 
 def main(argv=None):
-    engine, *argv = sys.argv[1:] if argv is None else argv
+    engine, workspace, *argv = sys.argv[1:] if argv is None else argv
+    workspace = Path(workspace)
     separator = argv.index("--") if "--" in argv else len(argv)
     command = argv[separator + 1 :]
     parser = Parser(description=__doc__, usage="diffprowl observe RUNNER [options] -- FULL_COMMAND ...")
@@ -984,9 +994,9 @@ def main(argv=None):
             None,
         )
         runner = options[0] if options and options[0] in {"playwright", "appium"} else None
-        return observe(types.SimpleNamespace(runner=runner, output=output), command, str(error))
+        return observe(types.SimpleNamespace(runner=runner, output=output), command, workspace, str(error))
     args.engine = Path(engine).resolve()
-    return observe(args, command)
+    return observe(args, command, workspace)
 
 
 if __name__ == "__main__":

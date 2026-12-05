@@ -24,7 +24,7 @@ BUILTINS = frozenset(
     "readline repl stream string_decoder sys timers tls trace_events tty url util v8 vm wasi worker_threads "
     "zlib".split()
 )
-REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^")
+REGEX_AFTER = set("(,=:[!&|?{;+-*%<>~^")
 REGEX_KEYWORDS = {
     "return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
     "throw", "case", "do", "else", "yield", "await",
@@ -39,7 +39,7 @@ PATTERNS = {
 # Any other use of these names loads modules this analysis cannot see.
 DYNAMIC = re.compile(
     r"(?<![\w$.])(?:module\s*\.\s*)?(?:require(?:\s*\.\s*resolve)?|import)\s*\("
-    r"|(?<![\w$.])require(?![\w$])(?!\s*(?:\(|\.\s*resolve\s*\())"
+    r"|(?<![\w$.])(?:module\s*\.\s*)?require(?![\w$])(?!\s*(?:\(|\.\s*resolve\s*\())"
     r"|\bcreateRequire\b|\brequire\s*\.\s*(?:cache|extensions|main)\b"
 )
 
@@ -102,7 +102,7 @@ def lex(text):
                 if position >= length or text[position] == "\n":
                     raise Unresolvable("unterminated string")
                 if text[position] == "\\":
-                    chunk.append(text[position + 1 : position + 2])
+                    chunk.append(text[position : position + 2])
                     position += 2
                 elif text[position] == char:
                     break
@@ -123,6 +123,8 @@ def lex(text):
                 if not closed:
                     braces.append(depth)
             last = "literal"
+        elif char == "/" and last == "}":
+            raise Unresolvable("slash after a closing brace could be division or a regular expression")
         elif char == "/" and (last in REGEX_AFTER or last in REGEX_KEYWORDS or not last):
             position, in_class = index + 1, False
             while True:
@@ -172,7 +174,10 @@ def specifiers(text):
     spans = []
     for pattern in PATTERNS.values():
         for match in pattern.finditer(code):
-            found.add(strings[int(match.group(1))])
+            specifier = strings[int(match.group(1))]
+            if "\\" in specifier:
+                raise Unresolvable("escaped module specifier")
+            found.add(specifier)
             spans.append(match.span())
     for match in DYNAMIC.finditer(code):
         if not any(start <= match.start() < end for start, end in spans):
@@ -186,7 +191,6 @@ class Graph:
     def __init__(self, root, tracked):
         self.root = Path(root).resolve()
         self.tracked = set(tracked)
-        self.directories = {str(PurePosixPath(p).parent) for p in self.tracked}
         self.cache = {}
 
     def read(self, name):
@@ -201,7 +205,7 @@ class Graph:
             raise self.cache[name]
         return self.cache[name]
 
-    def resolve(self, specifier, importer):
+    def resolve(self, specifier, importer, *, optional=False):
         """Return the tracked files a specifier may load; empty for packages and builtins."""
         if specifier.startswith(("./", "../")) or specifier in {".", ".."}:
             base = os.path.normpath(str(PurePosixPath(importer).parent / specifier)).replace(os.sep, "/")
@@ -210,12 +214,18 @@ class Graph:
             candidates = [base, *(base + suffix for suffix in MODULE_SUFFIXES)]
             stem, suffix = os.path.splitext(base)
             candidates += [stem + alternative for alternative in TS_ALTERNATIVES.get(suffix, ())]
-            candidates += [f"{base}/index{suffix}" for suffix in MODULE_SUFFIXES]
-            if f"{base}/package.json" in self.tracked:
+            candidates += [str(PurePosixPath(base, f"index{suffix}")) for suffix in MODULE_SUFFIXES]
+            manifest = PurePosixPath(base, "package.json")
+            manifest_path = self.root / manifest
+            if str(manifest) in self.tracked or manifest_path.exists() or manifest_path.is_symlink():
                 raise Unresolvable("directory import through package.json")
             found = {c for c in candidates if c in self.tracked}
-            if not found:
-                raise Unresolvable("relative import of an untracked or missing file")
+            for candidate in candidates:
+                path = self.root / candidate
+                if candidate not in found and (path.is_file() or path.is_symlink()):
+                    raise Unresolvable("relative import may load an untracked file")
+            if not found and not optional:
+                raise Unresolvable("relative import of a missing file")
             return found
         if specifier.startswith("node:") or specifier.split("/")[0] in BUILTINS:
             return set()
@@ -243,17 +253,17 @@ class Graph:
         files, pending = set(), [start]
         try:
             for specifier in extra:
-                try:
-                    pending.extend(self.resolve(specifier, start))
-                except Unresolvable:
-                    pass
+                pending.extend(self.resolve(specifier, start, optional=True))
             while pending:
                 name = pending.pop()
                 if name in files:
                     continue
                 files.add(name)
-                if not name.endswith(SOURCE_SUFFIXES):
+                suffix = PurePosixPath(name).suffix
+                if suffix == ".json":
                     continue
+                if suffix and suffix not in SOURCE_SUFFIXES:
+                    raise Unresolvable("unsupported module file type")
                 found, _ = self.read(name)
                 for specifier in found:
                     pending.extend(self.resolve(specifier, name))
@@ -268,5 +278,5 @@ class Graph:
             _, strings = self.read(config)
         except Unresolvable as error:
             return frozenset({config}), str(error)
-        relative = [s for s in strings if s.startswith(("./", "../"))]
+        relative = [s for s in strings if s.startswith(("./", "../")) and "\\" not in s]
         return self.closure(config, extra=relative)

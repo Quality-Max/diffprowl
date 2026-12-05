@@ -229,9 +229,9 @@ fn typed_expansion_reasons_are_stable_and_select_the_baseline_inventory() {
             }
             ExpandReason::EvidenceExpired => {
                 input.schema = 3;
-                input.observed_at = Some(100);
-                input.max_evidence_age = Some(10);
-                input.baseline.as_mut().unwrap().observed_at = Some(1);
+                input.observed_at = Some(Some(100));
+                input.max_evidence_age = Some(Some(10));
+                input.baseline.as_mut().unwrap().observed_at = Some(Some(1));
                 vec!["cancel", "landing", "subprocess"]
             }
             ExpandReason::RemovedExternalInput => {
@@ -453,9 +453,9 @@ fn schema_3_closures_come_and_go_with_their_test_files() {
 
 fn aged(now: u64, then: Option<u64>, max: Option<u64>) -> Request {
     let mut input = external_request();
-    input.observed_at = Some(now);
-    input.max_evidence_age = max;
-    input.baseline.as_mut().unwrap().observed_at = then;
+    input.observed_at = Some(Some(now));
+    input.max_evidence_age = max.map(Some);
+    input.baseline.as_mut().unwrap().observed_at = then.map(Some);
     input
 }
 
@@ -501,9 +501,43 @@ fn evidence_age_needs_schema_3_and_an_explicit_observation_time() {
     input.observed_at = None;
     assert!(plan(input).is_err());
     let mut input = typed_request();
-    input.observed_at = Some(10);
+    input.observed_at = Some(Some(10));
     assert!(plan(input).is_err());
     let mut input = typed_request();
-    input.baseline.as_mut().unwrap().observed_at = Some(10);
+    input.baseline.as_mut().unwrap().observed_at = Some(Some(10));
     assert!(plan(input).is_err());
+}
+
+#[test]
+fn legacy_schemas_reject_each_observation_time_field_even_when_null() {
+    use serde_json::{Value, json};
+
+    for schema in 1..=3 {
+        let input = json!({
+            "schema": schema,
+            "shared": "fingerprint",
+            "symbols": {"file:case": "same"},
+            "baseline": {
+                "shared": "fingerprint",
+                "symbols": {"file:case": "same"},
+                "tests": {"case": {"passed": true, "dependencies": ["file:case"]}}
+            }
+        });
+        assert!(plan(serde_json::from_value(input.clone()).unwrap()).is_ok());
+        for path in ["/observed_at", "/max_evidence_age", "/baseline/observed_at"] {
+            let mut input = input.clone();
+            let (parent, field) = path.rsplit_once('/').unwrap();
+            input.pointer_mut(parent).unwrap()[field] = Value::Null;
+            let result = plan(serde_json::from_value(input).unwrap());
+            if schema < 3 {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "observation times need shadow request schema 3",
+                    "{path} in schema {schema}"
+                );
+            } else {
+                assert!(!result.unwrap().expand, "{path} in schema {schema}");
+            }
+        }
+    }
 }
