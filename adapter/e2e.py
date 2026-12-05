@@ -66,10 +66,14 @@ def playwright_config(command):
     """The configuration file a Playwright command loads, as a path from the Git root."""
     for index, argument in enumerate(command):
         if argument.startswith("--config="):
-            return os.path.normpath(argument.split("=", 1)[1])
+            config = argument.split("=", 1)[1]
+            break
         if argument in {"-c", "--config"} and index + 1 < len(command):
-            return os.path.normpath(command[index + 1])
-    return next((name for name in DEFAULT_CONFIGS if Path(name).is_file()), None)
+            config = command[index + 1]
+            break
+    else:
+        return next((name for name in DEFAULT_CONFIGS if Path(name).is_file()), None)
+    return os.path.relpath(os.path.realpath(config))
 
 
 def derive(state, groups, setup_groups, info):
@@ -107,6 +111,8 @@ def derive(state, groups, setup_groups, info):
             if group in setup_groups:
                 # Tests of other projects depend on a setup project: its closure is shared.
                 roots |= files
+                if problem:
+                    problems.add("unresolved_setup_import")
             symbols[f"closure:{group}"] = digest([sorted((name, entries[name]) for name in files), problem])
             if problem:
                 # Unobserved: no dependencies, so every plan selects its tests.
@@ -118,7 +124,7 @@ def derive(state, groups, setup_groups, info):
             if name is not None and name not in roots:
                 # The runner loaded setup code that the configuration closure did not find.
                 problems.add("unrecognized_config" if name == info.get("config") else "unrecognized_global_setup")
-    shared_files = {p: v for p, v in entries.items() if p not in owners and (p in roots or p not in reached)}
+    shared_files = {p: v for p, v in entries.items() if p in roots or (p not in owners and p not in reached)}
     shared = digest(
         [
             state.runner,
@@ -334,7 +340,9 @@ def read_scope(path, runner):
     if scope["schema"] == 2 and scope.keys() - SCOPE_KEYS:
         # A newer scope must not be half-understood by an older observer.
         raise ObservationError("unknown scope key")
-    external = scope.get("external", {}) if scope["schema"] == 2 else {}
+    if scope["schema"] == 1 and "external" in scope:
+        raise ObservationError("external inputs require scope schema 2")
+    external = scope.get("external", {})
     if not isinstance(external, dict) or not all(isinstance(n, str) and EXTERNAL_NAME.match(n) for n in external):
         raise ObservationError("invalid external input names")
     for name, groups in [*scope["inputs"].items(), *external.items()]:
@@ -509,20 +517,24 @@ def finish(args, state, directory, code, elapsed):
     inputs, dependencies, unmatched, unresolved, problems = derive(state, groups, setup_groups, info)
     mapped = {group for group, keys in dependencies.items() if keys}
     plan, planned = {}, None
-    if state.current() != state.tree:
+    try:
+        external_unchanged = read_external(args.external_inputs) == state.external_values
+    except ObservationError:
+        external_unchanged = False
+    if state.current() != state.tree or not external_unchanged:
         reason, reusable = "inputs_changed_during_run", False
         complete = False
         receipt_problem = "source or input verification changed during execution"
     elif complete and unmatched:
         reason, reusable = "unknown_consumer", False
+    elif complete and problems:
+        reason, reusable = problems[0], False
     elif complete and not reason:
-        reason = problems[0] if problems else None
-        if not reason:
-            try:
-                plan = plan_shadow(inputs, state.old["evidence"], state.output, args.engine, schema=PLANNER_SCHEMA)
-                reason = plan.get("expand_reason") or plan.get("transport_fallback")
-            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-                reason = "planner_unavailable"
+        try:
+            plan = plan_shadow(inputs, state.old["evidence"], state.output, args.engine, schema=PLANNER_SCHEMA)
+            reason = plan.get("expand_reason") or plan.get("transport_fallback")
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            reason = "planner_unavailable"
         if not reason:
             # The bounded decision. Later expansions are measured against it.
             planned = plan["selected"]
