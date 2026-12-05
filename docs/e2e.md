@@ -130,9 +130,12 @@ status. A signal maps to 128 plus the signal number. Exit 2 means only that no
 command was supplied. Problems found before the run, such as an invalid scope, an
 existing output directory, a working directory other than the Git root, or unknown
 options, are recorded as `pre_run_problem` with `expand_reason: "observer_unavailable"`.
-If the report cannot be placed, the problem goes to stderr. Without `python3`, the
-binary runs the command itself and writes the same kind of report. A command that
-cannot be found exits 127, as in a POSIX shell.
+The binary launches and waits for the native command and provides its private
+results directory even without `python3`. Preparation and collection each have
+up to 60 seconds. If either fails, the binary keeps the native status and reports
+that observation was unavailable. The native command has no observer time limit.
+If the report cannot be placed, the problem goes to stderr. A command that cannot
+be found exits 127, as in a POSIX shell.
 
 ## Red runs and serial blocks
 

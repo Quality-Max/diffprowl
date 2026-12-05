@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -200,9 +201,17 @@ class NeverBlocksTheNativeRun(unittest.TestCase):
         (self.root / "nested").mkdir(parents=True)
         (self.root / "scope.json").write_text(json.dumps({"schema": 1, "inputs": {}, "junit_reports": ["t.xml"]}))
         (self.root / "run.py").write_text(
-            "import os, pathlib, sys\n"
+            "import os, pathlib, signal, sys\n"
+            "results = pathlib.Path(os.environ['DIFFPROWL_RESULTS_DIR'])\n"
+            "assert results.is_absolute()\n"
+            "with (results / 't.xml').open('x') as junit:\n"
+            "    junit.write('<testsuite/>')\n"
+            "if pid_file := os.environ.get('OBSERVER_PID_FILE'):\n"
+            "    os.kill(int(pathlib.Path(pid_file).read_text()), signal.SIGKILL)\n"
             "with open(sys.argv[1], 'a') as marker:\n"
             "    marker.write('ran\\n')\n"
+            "if os.environ.get('TERMINATE'):\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
             "sys.exit(int(os.environ.get('EXIT', '7')))\n"
         )
         for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "fixture"]):
@@ -222,6 +231,7 @@ class NeverBlocksTheNativeRun(unittest.TestCase):
             env={**os.environ, **(env or {})},
             capture_output=True,
             text=True,
+            timeout=10,
         )
         return result.returncode, marker.read_text() if marker.exists() else "", result.stderr
 
@@ -256,6 +266,12 @@ class NeverBlocksTheNativeRun(unittest.TestCase):
             ["appium", "--scope", "scope.json", "--output", self.work / "o"], env={"EXIT": "0"}
         )
         self.assertEqual((code, ran), (0, "ran\n"))
+        output = self.work / "signal"
+        code, ran, _ = self.run_observer(
+            ["appium", "--scope", "scope.json", "--output", output], env={"TERMINATE": "1"}
+        )
+        self.assertEqual((code, ran), (128 + signal.SIGTERM, "ran\n"))
+        self.assertEqual(json.loads((output / "report.json").read_text())["exit_code"], code)
         result = subprocess.run([ENGINE, "observe", "appium", "--scope", "scope.json", "--"], cwd=self.root)
         self.assertEqual(result.returncode, 2)
         result = subprocess.run(
@@ -277,23 +293,34 @@ class NeverBlocksTheNativeRun(unittest.TestCase):
         report = json.loads((output / "report.json").read_text())
         self.assertEqual((report["exit_code"], report["expand_reason"]), (7, "observer_unavailable"))
 
-    def test_an_adapter_that_dies_is_never_followed_by_a_second_run(self):
+    def test_unusable_tmpdir_still_supplies_a_fresh_results_directory(self):
+        output = self.work / "unusable-temp"
+        code, ran, _ = self.run_observer(
+            ["appium", "--scope", "scope.json", "--output", output],
+            env={"TMPDIR": str(self.work / "missing")},
+        )
+        self.assertEqual((code, ran), (7, "ran\n"))
+
+    def test_adapter_death_does_not_change_the_native_run(self):
         bin_dir = self.work / "bin"
         bin_dir.mkdir()
         python = bin_dir / "python3"
-        for behaviour, expected_code, expected_runs in [
-            # Crashed before starting the command: the engine starts it once.
-            ("exit 1", 7, "ran\n"),
-            # Started the command (marker removed) and died: never start it again.
-            ('rm "$DIFFPROWL_OBSERVER_STATE/pending"; exit 9', 9, ""),
+        for phase, script in [
+            ("before ready", "exit 1"),
+            ("after ready", 'touch "$6/ready"; exit 9'),
+            ("during run", 'echo "$$" > "$OBSERVER_PID_FILE"; touch "$6/ready"; exec /bin/sleep 30'),
         ]:
-            with self.subTest(behaviour):
-                python.write_text(f"#!/bin/sh\n{behaviour}\n")
+            with self.subTest(phase):
+                python.write_text(f"#!/bin/sh\n{script}\n")
                 python.chmod(0o755)
-                code, ran, _ = self.run_observer(
-                    ["appium", "--output", self.work / f"o{expected_code}"], env={"PATH": f"{bin_dir}:/usr/bin:/bin"}
-                )
-                self.assertEqual((code, ran), (expected_code, expected_runs))
+                env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+                if phase == "during run":
+                    env["OBSERVER_PID_FILE"] = str(self.work / "observer.pid")
+                output = self.work / phase
+                code, ran, _ = self.run_observer(["appium", "--output", output], env=env)
+                self.assertEqual((code, ran), (7, "ran\n"))
+                report = json.loads((output / "report.json").read_text())
+                self.assertEqual((report["exit_code"], report["expand_reason"]), (7, "observer_unavailable"))
 
 
 @unittest.skipUnless(shutil.which("node"), "requires node")

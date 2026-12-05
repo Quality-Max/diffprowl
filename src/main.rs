@@ -46,86 +46,142 @@ fn qualify(args: &[String]) -> Result<i32> {
 }
 
 fn observe(args: &[String]) -> Result<i32> {
-    // Exit 2 is reserved for a missing command. Once a command is known it runs
-    // exactly once and its status is returned, even if the observer cannot start.
-    let Some(command) = args
+    let Some((options, command)) = args
         .iter()
         .position(|arg| arg == "--")
-        .map(|index| &args[index + 1..])
-        .filter(|command| !command.is_empty())
+        .map(|index| (&args[..index], &args[index + 1..]))
+        .filter(|(_, command)| !command.is_empty())
     else {
         return Err("supply the full runner command after --".into());
     };
-    let state = ObserverState::create();
-    let mut adapter_args = vec![std::env::current_exe()?.to_string_lossy().into_owned()];
-    adapter_args.extend_from_slice(args);
-    let adapter = adapter_command(
-        "python3",
-        "e2e.py",
-        serde_json::json!({
-            "shadow.py": include_str!("../adapter/shadow.py"),
-            "e2e.py": include_str!("../adapter/e2e.py"),
-            "playwright_reporter.cjs": include_str!("../adapter/playwright_reporter.cjs"),
-        }),
-        &adapter_args,
-    )
-    .and_then(|mut adapter| {
-        if let Some(state) = &state {
-            adapter.env(OBSERVER_STATE, &state.directory);
-        }
-        Ok(adapter.status()?)
+
+    let workspace = ObserverWorkspace::create();
+    let observer = workspace.as_ref().and_then(|workspace| {
+        let adapter_args = [
+            std::env::current_exe().ok()?.to_string_lossy().into_owned(),
+            workspace.0.to_string_lossy().into_owned(),
+        ];
+        adapter_command(
+            "python3",
+            "e2e.py",
+            serde_json::json!({
+                "shadow.py": include_str!("../adapter/shadow.py"),
+                "e2e.py": include_str!("../adapter/e2e.py"),
+            }),
+            &adapter_args,
+        )
+        .ok()?
+        .args(args)
+        .env("TMPDIR", &workspace.0)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .ok()
+        .and_then(|mut child| {
+            if wait_for_observer(&mut child, Some(&workspace.0.join("ready"))) {
+                Some(child)
+            } else {
+                None
+            }
+        })
     });
-    match (&state, adapter) {
-        // The adapter removed the marker, so it started the command: never run it again.
-        (Some(state), Ok(status)) if !state.pending() => {
-            Ok(state.exit_code().unwrap_or_else(|| exit_code(status)))
+
+    let mut native = std::process::Command::new(&command[0]);
+    native.args(&command[1..]);
+    if let Some(workspace) = &workspace {
+        native.env("DIFFPROWL_RESULTS_DIR", workspace.0.join("results"));
+        if options.first().is_some_and(|runner| runner == "playwright")
+            || (observer.is_some() && workspace.0.join("playwright").is_file())
+        {
+            let reporter = workspace.0.join("playwright_reporter.cjs");
+            if std::fs::write(
+                &reporter,
+                include_str!("../adapter/playwright_reporter.cjs"),
+            )
+            .is_ok()
+            {
+                native.env("DIFFPROWL_PLAYWRIGHT_REPORTER", reporter);
+            }
         }
-        (None, Ok(status)) => Ok(exit_code(status)),
-        _ => Ok(run_unobserved(args, command)),
     }
+
+    // Only Rust starts and waits for the native command. The adapter can exit
+    // at any point without changing whether the command runs or its status.
+    let started = std::time::Instant::now();
+    let code = match native.status() {
+        Ok(status) => exit_code(status),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 127,
+        Err(_) => 126,
+    };
+    let elapsed = started.elapsed().as_secs_f64();
+    let observed = observer.is_some_and(|mut child| {
+        use std::io::Write;
+        if let Some(mut input) = child.stdin.take() {
+            let _ = writeln!(input, "{code} {elapsed}");
+        }
+        wait_for_observer(&mut child, None)
+    });
+    if !observed {
+        report_unobserved(options, code, elapsed);
+    }
+    Ok(code)
 }
 
-const OBSERVER_STATE: &str = "DIFFPROWL_OBSERVER_STATE";
-
-/// A private directory holding a `pending` marker that the adapter removes just
-/// before it starts the native command, and the command's exit status afterwards.
-struct ObserverState {
-    directory: std::path::PathBuf,
+/// Wait for either preparation or completion. A stalled observer never owns
+/// the runner's lifetime. The native command itself has no observer time limit.
+fn wait_for_observer(child: &mut std::process::Child, ready: Option<&Path>) -> bool {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return ready.is_none() && status.success(),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        if ready.is_some_and(Path::is_file) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if child.kill().is_ok() {
+        let _ = child.wait();
+    } else {
+        let _ = child.try_wait();
+    }
+    false
 }
 
-impl ObserverState {
+struct ObserverWorkspace(std::path::PathBuf);
+
+impl ObserverWorkspace {
     fn create() -> Option<Self> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_nanos();
-        let directory =
-            std::env::temp_dir().join(format!("diffprowl-observer-{}-{nonce}", std::process::id()));
+        let name = format!("diffprowl-observer-{}-{nonce}", std::process::id());
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&directory).ok()?;
-        let state = Self { directory };
-        std::fs::write(state.directory.join("pending"), b"").ok()?;
-        Some(state)
-    }
-
-    fn pending(&self) -> bool {
-        self.directory.join("pending").exists()
-    }
-
-    fn exit_code(&self) -> Option<i32> {
-        std::fs::read_to_string(self.directory.join("exit"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        let create = |parent: &Path| {
+            let directory = std::path::absolute(parent).ok()?.join(&name);
+            builder.create(&directory).ok()?;
+            let workspace = Self(directory);
+            builder.create(workspace.0.join("results")).ok()?;
+            Some(workspace)
+        };
+        let workspace = create(&std::env::temp_dir());
+        #[cfg(unix)]
+        let workspace = workspace.or_else(|| create(Path::new("/tmp")));
+        workspace
     }
 }
 
-impl Drop for ObserverState {
+impl Drop for ObserverWorkspace {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -137,11 +193,8 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(2)
 }
 
-/// The adapter could not start (no python3, a broken interpreter): run the
-/// command directly and record that it was not observed.
-fn run_unobserved(args: &[String], command: &[String]) -> i32 {
+fn report_unobserved(options: &[String], code: i32, elapsed: f64) {
     eprintln!("DiffProwl observer unavailable; the command ran without observation");
-    let options = &args[..args.len() - command.len() - 1];
     let output = options.iter().enumerate().find_map(|(index, arg)| {
         arg.strip_prefix("--output=")
             .map(str::to_owned)
@@ -158,15 +211,6 @@ fn run_unobserved(args: &[String], command: &[String]) -> i32 {
         }
         builder.create(&path).ok().map(|()| path)
     });
-    let started = std::time::Instant::now();
-    let code = match std::process::Command::new(&command[0])
-        .args(&command[1..])
-        .status()
-    {
-        Ok(status) => exit_code(status),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 127,
-        Err(_) => 126,
-    };
     if let Some(output) = output {
         let runner = options
             .first()
@@ -181,7 +225,7 @@ fn run_unobserved(args: &[String], command: &[String]) -> i32 {
             "complete": false,
             "expand_reason": "observer_unavailable",
             "receipt_problem": null,
-            "pre_run_problem": "observer adapter could not start",
+            "pre_run_problem": "observer adapter did not complete",
             "observed": 0,
             "not_run": 0,
             "planned_before_run": null,
@@ -190,13 +234,12 @@ fn run_unobserved(args: &[String], command: &[String]) -> i32 {
             "failures": [],
             "omitted_failures": null,
             "planning_seconds": null,
-            "full_run_seconds": started.elapsed().as_secs_f64(),
+            "full_run_seconds": elapsed,
         });
         if let Ok(text) = serde_json::to_string_pretty(&report) {
             let _ = std::fs::write(output.join("report.json"), text + "\n");
         }
     }
-    code
 }
 
 fn run_adapter(
