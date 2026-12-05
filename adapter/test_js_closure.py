@@ -19,6 +19,7 @@ export * from './reexport';
 export { b as c } from './b';
 export type { U } from './u';
 const legacy = require('./legacy');
+const moduleMethod = module.require('./module-method');
 const path = require.resolve('./resolved');
 import fixture = require('./fixture.json');
 const lazy = await import('./lazy');
@@ -34,6 +35,7 @@ const tpl = require(`./template`);
                 "./b",
                 "./u",
                 "./legacy",
+                "./module-method",
                 "./resolved",
                 "./fixture.json",
                 "./lazy",
@@ -67,6 +69,10 @@ import { real } from './real'; // trailing
             "const { createRequire } = require('node:module'); createRequire(__filename)('./a')",
             "delete require.cache[key]",
             "module.require(name)",
+            "const load = module.require.bind(module); load('./a')",
+            "const ratio = { valueOf: () => 10 } / require('./divisor') / 2;",
+            r"const setup = require('./set\u0075p');",
+            r"const setup = require(`./set\u0075p`);",
         ]:
             with self.subTest(text):
                 with self.assertRaises(Unresolvable):
@@ -90,6 +96,8 @@ class Closures(unittest.TestCase):
         "tests/data.json": "{}\n",
         "tests/b.spec.ts": "const util = require('./util');\nimport { test } from '@playwright/test';\nimport fs from 'node:fs';\nimport path from 'path';\n",
         "tests/util/index.ts": "export const util = 1;\n",
+        "tests/extensionless.spec.ts": "const loader = require('./loader');\n",
+        "tests/loader": "module.exports = require('./types');\n",
         "tests/esm.spec.ts": "import { two } from './helpers/two.js';\n",
         "tests/alias.spec.ts": "import { x } from '@app/helpers';\n",
         "tests/missing.spec.ts": "import { x } from './nowhere';\n",
@@ -144,6 +152,22 @@ class Closures(unittest.TestCase):
             with self.subTest(spec):
                 _, problem = self.graph.closure(f"tests/{spec}.spec.ts")
                 self.assertIsNotNone(problem)
+
+    def test_ignored_candidates_cannot_shadow_a_tracked_module(self):
+        for name in ("tests/util.js", "tests/util/package.json"):
+            with self.subTest(name):
+                path = self.root / name
+                path.write_text("{}")
+                try:
+                    _, problem = self.graph.closure("tests/b.spec.ts")
+                    self.assertIsNotNone(problem)
+                finally:
+                    path.unlink()
+
+    def test_extensionless_javascript_is_scanned_for_transitive_imports(self):
+        files, problem = self.graph.closure("tests/extensionless.spec.ts")
+        self.assertIsNone(problem)
+        self.assertEqual(files, {"tests/extensionless.spec.ts", "tests/loader", "tests/types.ts"})
 
     def test_config_closure_follows_setup_named_as_plain_strings(self):
         files, problem = self.graph.config_closure("playwright.config.ts")

@@ -25,6 +25,8 @@ def main(argv):
     cases = []
     for spec in sorted(pathlib.Path("tests").rglob("*.spec.ts")):
         group = spec.as_posix()
+        if group == os.environ.get("FAKE_OMIT_SPEC"):
+            continue
         lines = [line for line in spec.read_text().splitlines() if line.startswith("test('")]
         # `{date}` stands in for a date computed at collection time.
         titles = [line.split("'")[1].replace("{date}", os.environ.get("FAKE_DATE", "2027-03-28")) for line in lines]

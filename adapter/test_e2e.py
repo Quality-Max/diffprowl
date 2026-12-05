@@ -2,13 +2,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from e2e import ObservationError, junit, playwright
+from e2e import ObservationError, classify_command, junit, playwright
 
 ENGINE = Path(__file__).resolve().parents[1] / "target/debug/diffprowl"
 FAKE_PLAYWRIGHT = Path(__file__).with_name("fake_playwright.py")
@@ -141,6 +142,14 @@ class ExternalInputs(FakePlaywrightRepository):
         report = self.observe("future", external=self.STACK)
         self.assertEqual((report["_code"], report["pre_run_problem"]), (0, "unknown scope key"))
 
+    def test_schema_one_rejects_external_consumer_declarations(self):
+        scope = {"schema": 1, "inputs": {}, "external": {"image:app-a": []}}
+        self.commit({"scope.json": json.dumps(scope)})
+        report = self.observe("legacy", external=self.STACK)
+        self.assertEqual((report["_code"], report["pre_run_problem"]), (0, "external inputs require scope schema 2"))
+        self.assertEqual(report["expand_reason"], "observer_unavailable")
+        self.assertFalse((self.work / "legacy/baseline.json").exists())
+
 
 class MobileObservation(unittest.TestCase):
     def setUp(self):
@@ -165,6 +174,12 @@ for group in ('One', 'Two'):
         SubElement(case, 'failure')
 if os.environ.get('MUTATE'):
     Path('one').write_text('changed during the run')
+if 'CHANGE_EXTERNAL' in os.environ:
+    external = Path('../external.json')
+    if os.environ['CHANGE_EXTERNAL']:
+        external.write_text(os.environ['CHANGE_EXTERNAL'])
+    else:
+        external.unlink()
 if os.environ.get('REPORT') != 'missing':
     ElementTree(suite).write(Path(os.environ['DIFFPROWL_RESULTS_DIR']) / 'tests.xml')
 sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
@@ -208,6 +223,17 @@ sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
             capture_output=True,
         )
         return result.returncode, json.loads((output / "report.json").read_text())
+
+    def test_schema_one_rejects_inert_patterns(self):
+        scope_path = self.root / "scope.json"
+        scope = json.loads(scope_path.read_text())
+        scope["inert"] = ["docs/**"]
+        scope_path.write_text(json.dumps(scope))
+        self.commit()
+        code, report = self.observe("legacy", EXIT="7")
+        self.assertEqual((code, report["pre_run_problem"]), (7, "inert patterns require scope schema 2"))
+        self.assertEqual(report["expand_reason"], "observer_unavailable")
+        self.assertFalse((self.artifacts / "legacy/baseline.json").exists())
 
     def test_full_control_observes_bounded_plan_and_a_failure(self):
         self.assertEqual(self.observe("base")[1]["expand_reason"], "no_baseline")
@@ -307,6 +333,24 @@ sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
         self.assertEqual(report["expand_reason"], "unverified_inputs")
         self.assertFalse((self.artifacts / "hidden/baseline.json").exists())
 
+    def test_external_input_file_is_rechecked_after_the_native_run(self):
+        scope = self.root / "scope.json"
+        scope.write_text(json.dumps({**json.loads(scope.read_text()), "schema": 2, "external": {"image:app": ["One"]}}))
+        self.commit()
+        external = self.root.parent / "external.json"
+        initial = '{"image:app":"version-one"}'
+        external.write_text(initial)
+        extra = ("--external-inputs", external)
+        self.assertEqual(self.observe("base", extra=extra)[1]["expand_reason"], "no_baseline")
+        for name, value in (("changed", '{"image:app":"version-two"}'), ("invalid", "{"), ("removed", "")):
+            with self.subTest(name=name):
+                external.write_text(initial)
+                code, report = self.observe(name, "base", extra=extra, CHANGE_EXTERNAL=value)
+                self.assertEqual((code, report["complete"], report["planned_before_run"]), (0, False, None))
+                self.assertEqual(report["expand_reason"], "inputs_changed_during_run")
+                self.assertEqual(len(report["selected"]), 2)
+                self.assertFalse((self.artifacts / name / "baseline.json").exists())
+
     def test_declared_runner_failure_code_requires_a_matching_failure(self):
         scope = self.root / "scope.json"
         scope.write_text(json.dumps({**json.loads(scope.read_text()), "failure_exit_codes": [3]}))
@@ -371,10 +415,44 @@ class ImportClosures(FakePlaywrightRepository):
         report = self.observe("hidden", "base", FAKE_GLOBAL_SETUP="tests/hidden-setup.ts")
         self.assertEqual(report["expand_reason"], "unrecognized_global_setup")
         # Every project depends on a setup project: its specs' closures become shared.
+        self.commit({"tests/dynamic.spec.ts": "test('five'\n"})
         self.observe("with-setup", FAKE_SETUP_PROJECTS="api")
         self.commit({"tests/b.spec.ts": "import { label } from './helpers';\ntest('three'\n// edited\n"})
         report = self.observe("setup-edit", "with-setup", FAKE_SETUP_PROJECTS="api")
         self.assertEqual(report["expand_reason"], "shared_input_changed")
+
+    def test_unresolved_setup_project_expands_the_plan_and_cannot_supply_a_baseline(self):
+        self.observe("base")
+        for name, old in (("cold", None), ("warm", "base")):
+            with self.subTest(name):
+                report = self.observe(name, old, FAKE_SETUP_PROJECTS="api")
+                self.assertEqual(report["expand_reason"], "unresolved_setup_import")
+                self.assertEqual(len(report["selected"]), report["observed"])
+                self.assertTrue(report["complete"])
+                self.assertFalse((self.work / name / "baseline.json").exists())
+
+    def test_global_setup_dependencies_stay_shared_when_owned_and_listed_as_inert(self):
+        scope = {"schema": 2, "inputs": {"tests/seed.ts": ["tests/c.spec.ts"]}, "inert": ["tests/seed.ts"]}
+        self.commit({"scope.json": json.dumps(scope)})
+        self.observe("base", FAKE_GLOBAL_SETUP="tests/global-setup.ts")
+        self.commit({"tests/seed.ts": "export const seed = () => 2;\n"})
+        report = self.observe("edited", "base", FAKE_GLOBAL_SETUP="tests/global-setup.ts")
+        self.assertEqual(report["expand_reason"], "shared_input_changed")
+        self.assertEqual(len(report["selected"]), report["observed"])
+        self.assertEqual(report["inert_overridden"], ["tests/seed.ts"])
+
+    def test_absolute_config_options_allow_a_bounded_plan(self):
+        config = self.root / "playwright.config.ts"
+        alias = self.work / "app-alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        for index, runner_args in enumerate(
+            (("-c", config), ("--config", config), (f"--config={alias / config.name}",))
+        ):
+            with self.subTest(runner_args):
+                baseline = f"config-{index}"
+                self.observe(baseline, runner_args=runner_args)
+                report, groups = self.selected_groups(f"same-{index}", baseline, runner_args=runner_args)
+                self.assertEqual((report["expand_reason"], groups), (None, self.ALWAYS))
 
 
 class InertFiles(FakePlaywrightRepository):
@@ -417,6 +495,37 @@ class InertFiles(FakePlaywrightRepository):
         self.observe("base")
         self.commit({".github/workflows/e2e.yml": "on: [push, pull_request]\n"})
         self.assertEqual(self.observe("workflow", "base")["expand_reason"], "shared_input_changed")
+
+
+class PlaywrightCommands(unittest.TestCase):
+    def test_only_supported_launchers_allow_narrowing(self):
+        for launcher in (
+            ["playwright"],
+            ["node_modules/.bin/playwright"],
+            ["npx", "playwright"],
+            ["npx", "--no-install", "playwright"],
+            ["npm", "exec", "--", "playwright"],
+            ["node", "/app/node_modules/playwright/cli.js"],
+            ["node", "node_modules/@playwright/test/cli.js"],
+        ):
+            with self.subTest(launcher):
+                command = [*launcher, "test", "--workers=2", "--project=ui"]
+                self.assertEqual(classify_command("playwright", command), (command[:-1], True))
+
+        for launcher in (
+            ["python", "wrapper.py", "playwright"],
+            ["node", "scripts/cli.js"],
+            ["scripts/cli.js"],
+            ["scripts/playwright"],
+            ["node", "wrapper.js", "node_modules/playwright/cli.js"],
+        ):
+            with self.subTest(launcher):
+                command = [*launcher, "test", "--project=ui"]
+                self.assertEqual(classify_command("playwright", command), (command, False))
+
+    def test_a_missing_selection_value_does_not_consume_a_behaviour_option(self):
+        command = ["playwright", "test", "--project", "--workers=2"]
+        self.assertEqual(classify_command("playwright", command), (command, False))
 
 
 class NarrowedInvocations(FakePlaywrightRepository):
@@ -469,6 +578,27 @@ class NarrowedInvocations(FakePlaywrightRepository):
             report["shared_changes"], {"components": ["files"], "files": ["tests/data.txt"], "files_changed": 1}
         )
 
+    def test_a_shared_file_mode_change_is_named(self):
+        data = self.root / "tests/data.txt"
+        data.chmod(data.stat().st_mode | stat.S_IXUSR)
+        git_in(self.root, "update-index", "--chmod=+x", "tests/data.txt")
+        git_in(self.root, "commit", "-qm", "make data executable")
+        report = self.observe("executable", "base")
+        self.assertEqual(report["expand_reason"], "shared_input_changed")
+        self.assertEqual(
+            report["shared_changes"], {"components": ["files"], "files": ["tests/data.txt"], "files_changed": 1}
+        )
+
+    def test_narrowed_runs_keep_absent_setup_projects_shared(self):
+        self.observe("setup", FAKE_SETUP_PROJECTS="api")
+        observe_ui = {"runner_args": ["--project=ui"], "FAKE_SETUP_PROJECTS": "api"}
+        same = self.observe("same", "setup", **observe_ui)
+        self.assertEqual((same["expand_reason"], same["observed"], same["selected"]), (None, 3, []))
+        self.commit({"tests/b.spec.ts": "test('changed'\n"})
+        edited = self.observe("setup-edit", "setup", **observe_ui)
+        self.assertEqual(edited["expand_reason"], "shared_input_changed")
+        self.assertEqual(edited["shared_changes"]["files"], ["tests/b.spec.ts"])
+
     def test_new_and_renamed_cases_are_selected_without_expanding(self):
         self.commit({"tests/c.spec.ts": "test('four'\n"})
         report = self.observe("added", "base")
@@ -484,6 +614,17 @@ class NarrowedInvocations(FakePlaywrightRepository):
         self.assertEqual((report["expand_reason"], report["observed"]), ("collection_changed", 3))
         self.assertIsNotNone(report["planned_before_run"])
 
+    def test_an_unchanged_spec_that_vanishes_cannot_replace_the_baseline(self):
+        report = self.observe("lost-spec", "base", FAKE_OMIT_SPEC="tests/b.spec.ts")
+        self.assertEqual((report["expand_reason"], report["observed"]), ("collection_changed", 4))
+        self.assertFalse((self.work / "lost-spec/baseline.json").exists())
+
+    def test_a_deleted_spec_explains_its_missing_cases(self):
+        (self.root / "tests/b.spec.ts").unlink()
+        self.commit()
+        report = self.observe("deleted-spec", "base")
+        self.assertEqual((report["expand_reason"], report["observed"]), (None, 4))
+
 
 class NeverBlocksTheNativeRun(unittest.TestCase):
     """Every pre-run problem still runs the command once and returns its status."""
@@ -496,9 +637,17 @@ class NeverBlocksTheNativeRun(unittest.TestCase):
         (self.root / "nested").mkdir(parents=True)
         (self.root / "scope.json").write_text(json.dumps({"schema": 1, "inputs": {}, "junit_reports": ["t.xml"]}))
         (self.root / "run.py").write_text(
-            "import os, pathlib, sys\n"
+            "import os, pathlib, signal, sys\n"
+            "results = pathlib.Path(os.environ['DIFFPROWL_RESULTS_DIR'])\n"
+            "assert results.is_absolute()\n"
+            "with (results / 't.xml').open('x') as junit:\n"
+            "    junit.write('<testsuite/>')\n"
+            "if pid_file := os.environ.get('OBSERVER_PID_FILE'):\n"
+            "    os.kill(int(pathlib.Path(pid_file).read_text()), signal.SIGKILL)\n"
             "with open(sys.argv[1], 'a') as marker:\n"
             "    marker.write('ran\\n')\n"
+            "if os.environ.get('TERMINATE'):\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
             "sys.exit(int(os.environ.get('EXIT', '7')))\n"
         )
         for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "fixture"]):
@@ -518,6 +667,7 @@ class NeverBlocksTheNativeRun(unittest.TestCase):
             env={**os.environ, **(env or {})},
             capture_output=True,
             text=True,
+            timeout=10,
         )
         return result.returncode, marker.read_text() if marker.exists() else "", result.stderr
 
@@ -552,6 +702,12 @@ class NeverBlocksTheNativeRun(unittest.TestCase):
             ["appium", "--scope", "scope.json", "--output", self.work / "o"], env={"EXIT": "0"}
         )
         self.assertEqual((code, ran), (0, "ran\n"))
+        output = self.work / "signal"
+        code, ran, _ = self.run_observer(
+            ["appium", "--scope", "scope.json", "--output", output], env={"TERMINATE": "1"}
+        )
+        self.assertEqual((code, ran), (128 + signal.SIGTERM, "ran\n"))
+        self.assertEqual(json.loads((output / "report.json").read_text())["exit_code"], code)
         result = subprocess.run([ENGINE, "observe", "appium", "--scope", "scope.json", "--"], cwd=self.root)
         self.assertEqual(result.returncode, 2)
         result = subprocess.run(
@@ -573,23 +729,34 @@ class NeverBlocksTheNativeRun(unittest.TestCase):
         report = json.loads((output / "report.json").read_text())
         self.assertEqual((report["exit_code"], report["expand_reason"]), (7, "observer_unavailable"))
 
-    def test_an_adapter_that_dies_is_never_followed_by_a_second_run(self):
+    def test_unusable_tmpdir_still_supplies_a_fresh_results_directory(self):
+        output = self.work / "unusable-temp"
+        code, ran, _ = self.run_observer(
+            ["appium", "--scope", "scope.json", "--output", output],
+            env={"TMPDIR": str(self.work / "missing")},
+        )
+        self.assertEqual((code, ran), (7, "ran\n"))
+
+    def test_adapter_death_does_not_change_the_native_run(self):
         bin_dir = self.work / "bin"
         bin_dir.mkdir()
         python = bin_dir / "python3"
-        for behaviour, expected_code, expected_runs in [
-            # Crashed before starting the command: the engine starts it once.
-            ("exit 1", 7, "ran\n"),
-            # Started the command (marker removed) and died: never start it again.
-            ('rm "$DIFFPROWL_OBSERVER_STATE/pending"; exit 9', 9, ""),
+        for phase, script in [
+            ("before ready", "exit 1"),
+            ("after ready", 'touch "$6/ready"; exit 9'),
+            ("during run", 'echo "$$" > "$OBSERVER_PID_FILE"; touch "$6/ready"; exec /bin/sleep 30'),
         ]:
-            with self.subTest(behaviour):
-                python.write_text(f"#!/bin/sh\n{behaviour}\n")
+            with self.subTest(phase):
+                python.write_text(f"#!/bin/sh\n{script}\n")
                 python.chmod(0o755)
-                code, ran, _ = self.run_observer(
-                    ["appium", "--output", self.work / f"o{expected_code}"], env={"PATH": f"{bin_dir}:/usr/bin:/bin"}
-                )
-                self.assertEqual((code, ran), (expected_code, expected_runs))
+                env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+                if phase == "during run":
+                    env["OBSERVER_PID_FILE"] = str(self.work / "observer.pid")
+                output = self.work / phase
+                code, ran, _ = self.run_observer(["appium", "--output", output], env=env)
+                self.assertEqual((code, ran), (7, "ran\n"))
+                report = json.loads((output / "report.json").read_text())
+                self.assertEqual((report["exit_code"], report["expand_reason"]), (7, "observer_unavailable"))
 
 
 @unittest.skipUnless(shutil.which("node"), "requires node")
