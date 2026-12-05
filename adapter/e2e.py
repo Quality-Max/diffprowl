@@ -14,7 +14,6 @@ import platform
 import re
 import subprocess
 import sys
-import tempfile
 import time
 import types
 import xml.etree.ElementTree as ET
@@ -27,9 +26,6 @@ BASELINE_SCHEMA = 3
 PLANNER_SCHEMA = 3
 SCOPE_KEYS = {"schema", "inputs", "external", "junit_reports", "failure_exit_codes"}
 EXTERNAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}\Z")
-# The engine creates this directory with a `pending` marker. Removing the marker
-# tells it the native command has been started, so it must never start it again.
-STATE_ENV = "DIFFPROWL_OBSERVER_STATE"
 
 
 def digest(value):
@@ -544,33 +540,7 @@ def unobserved(args, state, code, elapsed):
         )
 
 
-def run_native(command, env):
-    """Start the command exactly once. Mirrors a POSIX shell for commands that cannot start."""
-    marker = os.environ.get(STATE_ENV)
-    if marker:
-        try:
-            os.unlink(Path(marker) / "pending")
-        except FileNotFoundError:
-            pass
-    started = time.monotonic()
-    try:
-        code = subprocess.run(command, env=env).returncode
-    except FileNotFoundError:
-        print("DiffProwl: the observed command was not found", file=sys.stderr)
-        code = 127
-    except OSError:
-        print("DiffProwl: the observed command could not be started", file=sys.stderr)
-        code = 126
-    elapsed = time.monotonic() - started
-    if marker:
-        try:
-            (Path(marker) / "exit").write_text(str(code))
-        except OSError:
-            pass
-    return code, elapsed
-
-
-def observe(args, command, problem=None):
+def observe(args, command, workspace, problem=None):
     state = types.SimpleNamespace(problem=problem, output=None, old=None, plan={})
     if problem and getattr(args, "output", None):
         try:
@@ -585,29 +555,22 @@ def observe(args, command, problem=None):
             state.problem = str(error)
         except Exception as error:  # noqa: BLE001 - the native run must still happen.
             state.problem = f"observer setup failed ({type(error).__name__})"
-    env = {key: value for key, value in os.environ.items() if key != STATE_ENV}
-    runner = getattr(args, "runner", None)
+    # Rust owns the runner. Signal that planning is finished, then wait for
+    # the normalized exit status and runtime before collecting its receipts.
+    if args.runner == "playwright":
+        (workspace / "playwright").touch()
+    (workspace / "ready").touch()
+    code_text, elapsed_text = sys.stdin.readline().split()
+    code, elapsed = int(code_text), float(elapsed_text)
     try:
-        directory = tempfile.TemporaryDirectory(prefix="diffprowl-results-")
-    except OSError:
-        directory = None
-    try:
-        if directory is not None:
-            env["DIFFPROWL_RESULTS_DIR"] = directory.name
-        if runner == "playwright":
-            env["DIFFPROWL_PLAYWRIGHT_REPORTER"] = str(Path(__file__).with_name("playwright_reporter.cjs"))
-        code, elapsed = run_native(command, env)
-        try:
-            if state.problem:
-                unobserved(args, state, code, elapsed)
-            else:
-                finish(args, state, directory and directory.name, code, elapsed)
-        except Exception as error:  # noqa: BLE001 - never replace the native status.
-            print(f"DiffProwl observation failed after the run ({type(error).__name__})", file=sys.stderr)
-    finally:
-        if directory is not None:
-            directory.cleanup()
-    return 128 - code if code < 0 else code
+        if state.problem:
+            unobserved(args, state, code, elapsed)
+        else:
+            finish(args, state, workspace / "results", code, elapsed)
+    except Exception as error:  # noqa: BLE001 - report the collector failure without changing the native status.
+        print(f"DiffProwl observation failed after the run ({type(error).__name__})", file=sys.stderr)
+        return 1
+    return 0
 
 
 class Parser(argparse.ArgumentParser):
@@ -616,7 +579,8 @@ class Parser(argparse.ArgumentParser):
 
 
 def main(argv=None):
-    engine, *argv = sys.argv[1:] if argv is None else argv
+    engine, workspace, *argv = sys.argv[1:] if argv is None else argv
+    workspace = Path(workspace)
     separator = argv.index("--") if "--" in argv else len(argv)
     command = argv[separator + 1 :]
     parser = Parser(description=__doc__, usage="diffprowl observe RUNNER [options] -- FULL_COMMAND ...")
@@ -646,9 +610,9 @@ def main(argv=None):
             None,
         )
         runner = options[0] if options and options[0] in {"playwright", "appium"} else None
-        return observe(types.SimpleNamespace(runner=runner, output=output), command, str(error))
+        return observe(types.SimpleNamespace(runner=runner, output=output), command, workspace, str(error))
     args.engine = Path(engine).resolve()
-    return observe(args, command)
+    return observe(args, command, workspace)
 
 
 if __name__ == "__main__":
