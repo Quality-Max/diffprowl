@@ -115,6 +115,55 @@ Unmapped cases and skipped or retried cases stay in the plan. Input ownership is
 declared by the application. Browser traffic and mobile UI actions do not prove
 which other tests consume a backend service.
 
+### Inputs outside the repository
+
+A system under test that runs from container images, or any other input outside
+Git, can be supplied as typed external inputs instead of one opaque runtime string.
+Pass a JSON object of names and versions or digests, and declare each name's
+consumers in a schema 2 scope:
+
+```json
+{"image:app-a": "sha256:…", "image:app-b": "sha256:…", "image:mail-mock": "sha256:…"}
+```
+
+```json
+{
+  "schema": 2,
+  "inputs": {},
+  "external": {
+    "image:app-a": ["tests/a-*.spec.ts", "tests/checkout.spec.ts"],
+    "image:app-b": ["tests/b-*.spec.ts"],
+    "image:mail-mock": ["**"]
+  }
+}
+```
+
+```sh
+"$ENGINE" observe playwright --scope playwright.json --runtime-id "$BROWSER_IMAGE_DIGEST" \
+  --external-inputs ../stack.json --baseline ../base/baseline.json --output ../head \
+  -- npx --no-install playwright test
+```
+
+A changed value selects only the cases whose spec matches that name's consumers.
+A supplied name that the scope does not declare gives `undeclared_external_input`,
+and a declared name that is not supplied gives `missing_external_input`. Both expand
+to the full suite, are folded into the shared fingerprint, and are listed by name
+in `external_inputs` in the report. Values are hashed before they reach any artifact.
+Names are not special-cased: a component can publish one digest per area with
+names such as `api:billing`. The same mechanism covers those finer keys.
+
+The observer reads the external input file again after the native command exits.
+If the values changed or the file can no longer be read or validated, the
+observation records `inputs_changed_during_run` and writes no baseline.
+
+In a schema 2 scope, consumer lists in `inputs` and `external` hold glob patterns
+over spec paths: `**` crosses directories, `*` and `?` do not. Patterns resolve
+against the observed inventory, and `baseline.json` records the resolved
+dependencies of each case. A pattern that matches no spec gives `unknown_consumer`,
+is listed in `unmatched_consumers`, and no baseline is written. A schema 2 scope
+rejects keys this observer does not know, so an older observer never half-applies
+a newer scope. Schema 1 scopes keep exact group names and reject the `external` key.
+
 Use an immutable, nonsecret runtime identity covering the runner and driver versions,
 device/OS or browser build, app build, backend/fixture revision, and any external
 settings that affect discovery or behavior. Supply a new identity when any of those
@@ -205,8 +254,8 @@ expand the plan. An incomplete report has `complete: false` and
 `omitted_failures: null`. Check these fields independently of the native exit
 status. The normal CI gate still receives the runner's status. Selection counts
 measure cases. The timing fields record planning and full-suite execution separately.
-This is report schema 2 and baseline schema 2. A schema 1 baseline is not
-reinterpreted; it gives `baseline_schema_unsupported`.
+This is report schema 2 and baseline schema 3. An older baseline is not
+reinterpreted; it gives `baseline_schema_unsupported`. Plans use planner schema 3.
 
 [Playwright reporter API](https://playwright.dev/docs/api/class-reporter) ·
 [WebdriverIO JUnit reporter](https://webdriver.io/docs/junit-reporter/) ·

@@ -12,6 +12,135 @@ import unittest
 from e2e import ObservationError, junit, playwright
 
 ENGINE = Path(__file__).resolve().parents[1] / "target/debug/diffprowl"
+FAKE_PLAYWRIGHT = Path(__file__).with_name("fake_playwright.py")
+
+
+def git_in(root, *args):
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+        cwd=root,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+class FakePlaywrightRepository(unittest.TestCase):
+    """A Git root with spec files, observed through the fake Playwright runner."""
+
+    FILES = {}
+    SCOPE = {"schema": 2, "inputs": {}}
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.root = self.work / "app"
+        self.root.mkdir()
+        self.write(self.FILES)
+        self.write({"scope.json": json.dumps(self.SCOPE)})
+        git_in(self.root, "init", "-q")
+        self.commit()
+
+    def write(self, files):
+        for name, text in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def commit(self, files=None):
+        if files:
+            self.write(files)
+        git_in(self.root, "add", "-A")
+        git_in(self.root, "commit", "-qm", "change", "--allow-empty")
+
+    def observe(self, name, baseline=None, args=(), runner_args=(), external=None, **env):
+        output = self.work / name
+        options = ["--scope", "scope.json", "--output", output, "--runtime-id", "browsers-1", *args]
+        if baseline:
+            options += ["--baseline", self.work / baseline / "baseline.json"]
+        if external is not None:
+            stack = self.work / f"{name}-stack.json"
+            stack.write_text(json.dumps(external))
+            options += ["--external-inputs", stack]
+        result = subprocess.run(
+            [ENGINE, "observe", "playwright", *options, "--", sys.executable, FAKE_PLAYWRIGHT, *runner_args],
+            cwd=self.root,
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+        )
+        report = json.loads((output / "report.json").read_text())
+        report["_code"] = result.returncode
+        return report
+
+
+class ExternalInputs(FakePlaywrightRepository):
+    FILES = {
+        "tests/a-login.spec.ts": "test('signs in'\ntest('signs out'\n",
+        "tests/a-cart.spec.ts": "test('adds'\n",
+        "tests/b-search.spec.ts": "test('finds'\n",
+    }
+    SCOPE = {
+        "schema": 2,
+        "inputs": {},
+        "external": {"image:app-a": ["tests/a-*.spec.ts"], "image:app-b": ["tests/b-*.spec.ts"]},
+    }
+    STACK = {"image:app-a": "sha256:aaaa-private-digest", "image:app-b": "sha256:bbbb-private-digest"}
+
+    def selected_groups(self, name, *args, **kwargs):
+        identities = self.work / f"{name}.names.json"
+        report = self.observe(name, *args, args=["--identities", identities], **kwargs)
+        return report, sorted({json.loads(identities.read_text())[n]["group"] for n in report["selected"]})
+
+    def test_a_changed_digest_selects_only_its_declared_consumers(self):
+        base, _ = self.selected_groups("base", external=self.STACK)
+        self.assertEqual((base["expand_reason"], base["observed"]), ("no_baseline", 8))
+        same, groups = self.selected_groups("same", "base", external=self.STACK)
+        self.assertEqual((same["expand_reason"], groups), (None, []))
+        report, groups = self.selected_groups("a-moved", "base", external={**self.STACK, "image:app-a": "sha256:a2"})
+        self.assertEqual((report["expand_reason"], report["complete"]), (None, True))
+        self.assertEqual(groups, ["tests/a-cart.spec.ts", "tests/a-login.spec.ts"])
+        self.assertEqual(report["selected_by_group"], {"tests/a-cart.spec.ts": 2, "tests/a-login.spec.ts": 4})
+        # Digest values never reach an artifact; only their hashes do.
+        for artifact in ("base/report.json", "base/baseline.json", "a-moved/report.json"):
+            self.assertNotIn("private-digest", (self.work / artifact).read_text())
+
+    def test_undeclared_and_missing_keys_expand_with_machine_readable_reasons(self):
+        self.observe("base", external=self.STACK)
+        report = self.observe("undeclared", "base", external={**self.STACK, "image:mock-mail": "sha256:m1"})
+        self.assertEqual(report["expand_reason"], "undeclared_external_input")
+        self.assertEqual(report["external_inputs"], {"undeclared": ["image:mock-mail"], "missing": []})
+        self.assertEqual(len(report["selected"]), 8)
+        report = self.observe("removed", "base", external={"image:app-a": self.STACK["image:app-a"]})
+        self.assertEqual(report["expand_reason"], "missing_external_input")
+        self.assertEqual(report["external_inputs"], {"undeclared": [], "missing": ["image:app-b"]})
+        self.assertEqual(len(report["selected"]), 8)
+        # Without a baseline the reason stays no_baseline; the problem is still reported.
+        report = self.observe("cold", external={})
+        self.assertEqual(report["expand_reason"], "no_baseline")
+        self.assertEqual(report["external_inputs"]["missing"], ["image:app-a", "image:app-b"])
+
+    def test_a_pattern_that_matches_no_spec_is_an_unknown_consumer(self):
+        scope = {**self.SCOPE, "external": {**self.SCOPE["external"], "image:app-c": ["tests/c-*.spec.ts"]}}
+        self.commit({"scope.json": json.dumps(scope)})
+        report = self.observe("base", external={**self.STACK, "image:app-c": "sha256:c"})
+        self.assertEqual(report["expand_reason"], "unknown_consumer")
+        self.assertEqual(report["unmatched_consumers"], ["tests/c-*.spec.ts"])
+        self.assertFalse((self.work / "base/baseline.json").exists())
+
+    def test_a_newer_scope_key_is_rejected_and_the_run_still_happens(self):
+        self.commit({"scope.json": json.dumps({**self.SCOPE, "volatile": {"tags": ["@clock"]}})})
+        report = self.observe("future", external=self.STACK)
+        self.assertEqual((report["_code"], report["pre_run_problem"]), (0, "unknown scope key"))
+
+    def test_schema_one_rejects_external_consumer_declarations(self):
+        scope = {"schema": 1, "inputs": {}, "external": {"image:app-a": []}}
+        self.commit({"scope.json": json.dumps(scope)})
+        report = self.observe("legacy", external=self.STACK)
+        self.assertEqual((report["_code"], report["pre_run_problem"]), (0, "external inputs require scope schema 2"))
+        self.assertEqual(report["expand_reason"], "observer_unavailable")
+        self.assertFalse((self.work / "legacy/baseline.json").exists())
 
 
 class MobileObservation(unittest.TestCase):
@@ -37,6 +166,12 @@ for group in ('One', 'Two'):
         SubElement(case, 'failure')
 if os.environ.get('MUTATE'):
     Path('one').write_text('changed during the run')
+if 'CHANGE_EXTERNAL' in os.environ:
+    external = Path('../external.json')
+    if os.environ['CHANGE_EXTERNAL']:
+        external.write_text(os.environ['CHANGE_EXTERNAL'])
+    else:
+        external.unlink()
 if os.environ.get('REPORT') != 'missing':
     ElementTree(suite).write(Path(os.environ['DIFFPROWL_RESULTS_DIR']) / 'tests.xml')
 sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
@@ -178,6 +313,24 @@ sys.exit(int(os.environ.get('EXIT', bool(suite.findall('.//failure')))))
         _, report = self.observe("hidden", "base")
         self.assertEqual(report["expand_reason"], "unverified_inputs")
         self.assertFalse((self.artifacts / "hidden/baseline.json").exists())
+
+    def test_external_input_file_is_rechecked_after_the_native_run(self):
+        scope = self.root / "scope.json"
+        scope.write_text(json.dumps({**json.loads(scope.read_text()), "schema": 2, "external": {"image:app": ["One"]}}))
+        self.commit()
+        external = self.root.parent / "external.json"
+        initial = '{"image:app":"version-one"}'
+        external.write_text(initial)
+        extra = ("--external-inputs", external)
+        self.assertEqual(self.observe("base", extra=extra)[1]["expand_reason"], "no_baseline")
+        for name, value in (("changed", '{"image:app":"version-two"}'), ("invalid", "{"), ("removed", "")):
+            with self.subTest(name=name):
+                external.write_text(initial)
+                code, report = self.observe(name, "base", extra=extra, CHANGE_EXTERNAL=value)
+                self.assertEqual((code, report["complete"], report["planned_before_run"]), (0, False, []))
+                self.assertEqual(report["expand_reason"], "inputs_changed_during_run")
+                self.assertEqual(len(report["selected"]), 2)
+                self.assertFalse((self.artifacts / name / "baseline.json").exists())
 
     def test_declared_runner_failure_code_requires_a_matching_failure(self):
         scope = self.root / "scope.json"

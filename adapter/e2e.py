@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -21,7 +22,10 @@ from pathlib import Path
 from shadow import plan_shadow
 
 REPORT_SCHEMA = 2
-BASELINE_SCHEMA = 2
+BASELINE_SCHEMA = 3
+PLANNER_SCHEMA = 3
+SCOPE_KEYS = {"schema", "inputs", "external", "junit_reports", "failure_exit_codes"}
+EXTERNAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}\Z")
 
 
 def digest(value):
@@ -36,7 +40,7 @@ class ObservationError(ValueError):
     """A diagnostic independent of user- and runner-supplied strings."""
 
 
-def snapshot(scope, engine, runner, command, runtime):
+def snapshot(scope, engine, runner, command, runtime, external):
     # Use index blob IDs and modes. A dirty tree cannot supply reusable evidence.
     if git("rev-parse", "--show-prefix").strip():
         raise ObservationError("run from the application Git root")
@@ -52,16 +56,87 @@ def snapshot(scope, engine, runner, command, runtime):
     clean = clean and subprocess.run(["git", "diff-index", "--cached", "--quiet", "HEAD"]).returncode == 0
     clean = clean and not git("ls-files", "--others", "--exclude-standard", "-z")
     owners = scope["inputs"]
+    declared = scope.get("external", {})
     symbols = {f"file:{p}": digest(entries[p]) for p in owners if p in entries}
+    # Values are hashed: a digest list or version string never reaches an artifact.
+    symbols.update({f"external:{n}": digest(["external", v]) for n, v in external.items() if n in declared})
+    undeclared = {n: digest(["external", v]) for n, v in external.items() if n not in declared}
     shared = {p: v for p, v in entries.items() if p not in owners}
     return (
         {
             "symbols": symbols,
-            "shared": digest([runner, command, scope, runtime, platform.system(), platform.machine(), engine, shared]),
+            "shared": digest(
+                [runner, command, scope, runtime, platform.system(), platform.machine(), engine, shared, undeclared]
+            ),
         },
         git("rev-parse", "HEAD").decode().strip(),
         clean and bool(runtime) and owners.keys() <= entries.keys(),
     )
+
+
+def glob(pattern):
+    """Compile a consumer pattern over spec paths: `**` crosses directories, `*` and `?` do not."""
+    parts, index = [], 0
+    while index < len(pattern):
+        if pattern.startswith("**/", index):
+            parts.append("(?:.*/)?")
+            index += 3
+        elif pattern.startswith("**", index):
+            parts.append(".*")
+            index += 2
+        elif pattern[index] == "*":
+            parts.append("[^/]*")
+            index += 1
+        elif pattern[index] == "?":
+            parts.append("[^/]")
+            index += 1
+        else:
+            parts.append(re.escape(pattern[index]))
+            index += 1
+    return re.compile("".join(parts) + r"\Z")
+
+
+def consumers(scope):
+    """Map each typed input key to (pattern, compiled) consumers. Schema 1 lists exact groups."""
+    exact = scope["schema"] == 1
+    declared = [(f"file:{name}", groups) for name, groups in scope["inputs"].items()]
+    declared += [(f"external:{name}", groups) for name, groups in scope.get("external", {}).items()]
+    return {
+        key: [(g, re.compile(re.escape(g) + r"\Z") if exact else glob(g)) for g in groups] for key, groups in declared
+    }
+
+
+def resolve(patterns, groups):
+    """Return each group's dependencies and the patterns that match no group."""
+    dependencies = {
+        group: sorted(key for key, compiled in patterns.items() if any(c.match(group) for _, c in compiled))
+        for group in groups
+    }
+    unmatched = sorted(
+        {text for compiled in patterns.values() for text, c in compiled if not any(c.match(g) for g in groups)}
+    )
+    return dependencies, unmatched
+
+
+def read_external(path):
+    """Name -> version/digest pairs for inputs outside the repository."""
+    if path is None:
+        return {}
+    try:
+        values = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        raise ObservationError("unreadable external inputs") from None
+    if not isinstance(values, dict) or not all(
+        isinstance(name, str)
+        and EXTERNAL_NAME.match(name)
+        and isinstance(value, str)
+        and value.strip()
+        and value.isprintable()
+        and len(value) <= 1024
+        for name, value in values.items()
+    ):
+        raise ObservationError("invalid external inputs")
+    return values
 
 
 def identifier(value):
@@ -188,13 +263,21 @@ def junit(directory, reports):
 
 def read_scope(path, runner):
     scope = json.loads(path.read_bytes())
-    if not isinstance(scope, dict) or scope.get("schema") != 1 or not isinstance(scope.get("inputs"), dict):
+    if not isinstance(scope, dict) or scope.get("schema") not in {1, 2} or not isinstance(scope.get("inputs"), dict):
         raise ObservationError("invalid scope")
-    for name, groups in scope["inputs"].items():
+    if scope["schema"] == 2 and scope.keys() - SCOPE_KEYS:
+        # A newer scope must not be half-understood by an older observer.
+        raise ObservationError("unknown scope key")
+    if scope["schema"] == 1 and "external" in scope:
+        raise ObservationError("external inputs require scope schema 2")
+    external = scope.get("external", {})
+    if not isinstance(external, dict) or not all(isinstance(n, str) and EXTERNAL_NAME.match(n) for n in external):
+        raise ObservationError("invalid external input names")
+    for name, groups in [*scope["inputs"].items(), *external.items()]:
         if not isinstance(groups, list) or not groups or not all(identifier(g) for g in groups):
             raise ObservationError("invalid input consumers")
-        if not relative(name):
-            raise ObservationError("invalid input path")
+    if not all(relative(name) for name in scope["inputs"]):
+        raise ObservationError("invalid input path")
     if runner == "appium":
         reports = scope.get("junit_reports")
         if not isinstance(reports, list) or not reports or not all(relative(p) and p.endswith(".xml") for p in reports):
@@ -277,25 +360,41 @@ def prepare(args, command, state):
         raise ObservationError("use a new output directory") from None
     state.output = output
     state.scope = read_scope(args.scope, args.runner)
+    external = read_external(args.external_inputs)
+    declared = state.scope.get("external", {})
+    state.external = {
+        "undeclared": sorted(external.keys() - declared.keys()),
+        "missing": sorted(declared.keys() - external.keys()),
+    }
     engine_digest = hashlib.sha256(args.engine.read_bytes()).hexdigest()
 
-    def current():
+    def current(external_values=None):
+        if external_values is None:
+            try:
+                external_values = read_external(args.external_inputs)
+            except ObservationError:
+                return None, None, False
         try:
-            return snapshot(state.scope, engine_digest, args.runner, command, args.runtime_id)
+            return snapshot(state.scope, engine_digest, args.runner, command, args.runtime_id, external_values)
         except (OSError, subprocess.SubprocessError):
             return None, None, False
 
     state.current = current
     started = time.monotonic()
-    state.inputs, state.commit, state.reusable = current()
+    state.inputs, state.commit, state.reusable = current(external)
     state.old, state.reason = (
         read_baseline(args.baseline, state.commit, args.runner) if state.commit else (None, "unverified_inputs")
     )
     if not state.reusable:
         state.reason = "unverified_inputs"
+    elif state.reason is None and state.external["undeclared"]:
+        # The scope cannot say who consumes it: it stays shared and nothing is reused.
+        state.reason = "undeclared_external_input"
+    elif state.reason is None and state.external["missing"]:
+        state.reason = "missing_external_input"
     if not state.reason:
         try:
-            state.plan = plan_shadow(state.inputs, state.old["evidence"], output, args.engine, schema=2)
+            state.plan = plan_shadow(state.inputs, state.old["evidence"], output, args.engine, schema=PLANNER_SCHEMA)
             state.reason = state.plan.get("expand_reason") or state.plan.get("transport_fallback")
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             state.reason = "planner_unavailable"
@@ -342,15 +441,14 @@ def finish(args, state, directory, code, elapsed):
         receipt_problem = "unreadable or invalid runner report"
 
     reason, reusable = state.reason, state.reusable
-    groups = collections.defaultdict(list)
-    for name, consumers in state.scope["inputs"].items():
-        for group in consumers:
-            groups[group].append(f"file:{name}")
+    # Consumer patterns resolve against the observed inventory; the baseline records the result.
+    groups, unmatched = resolve(consumers(state.scope), {case["group"] for case in cases.values()})
+    mapped = {group for group, keys in groups.items() if keys}
     if state.current() != (state.inputs, state.commit, state.reusable):
         reason, reusable = "inputs_changed_during_run", False
         complete = False
         receipt_problem = "source or input verification changed during execution"
-    elif complete and groups.keys() - {case["group"] for case in cases.values()}:
+    elif complete and unmatched:
         reason, reusable = "unknown_consumer", False
     elif complete and state.old and not reason:
         if version != state.old["version"]:
@@ -376,13 +474,14 @@ def finish(args, state, directory, code, elapsed):
             selected=selected,
             selected_by_group=dict(
                 collections.Counter(
-                    cases[node]["group"] if cases[node]["group"] in groups else "(unmapped)" for node in selected
+                    cases[node]["group"] if cases[node]["group"] in mapped else "(unmapped)" for node in selected
                 )
             ),
             failures=failed,
             omitted_failures=(
                 sorted(set(failed) - set(planned if planned is not None else selected)) if complete else None
             ),
+            unmatched_consumers=unmatched if complete else [],
             full_run_seconds=elapsed,
         ),
     )
@@ -392,7 +491,7 @@ def finish(args, state, directory, code, elapsed):
         # Red runs keep their receipts: failed and not-run cases are recorded as not
         # passed, so a later plan always selects them and never reuses them.
         tests = {
-            node: {"passed": case["outcome"] == "passed", "dependencies": sorted(groups[case["group"]])}
+            node: {"passed": case["outcome"] == "passed", "dependencies": groups[case["group"]]}
             for node, case in cases.items()
         }
         write(
@@ -430,6 +529,8 @@ def report(args, state, **fields):
         "selected_by_group": {},
         "failures": [],
         "omitted_failures": None,
+        "external_inputs": getattr(state, "external", None),
+        "unmatched_consumers": [],
         "planning_seconds": getattr(state, "planning_seconds", None),
         "full_run_seconds": None,
     }
@@ -498,6 +599,9 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--runtime-id", help="non-secret immutable identity of the external test environment")
+    parser.add_argument(
+        "--external-inputs", type=Path, help="JSON object of input names and versions outside the repository"
+    )
     parser.add_argument("--identities", type=Path, help="new owner-only file mapping case hashes to test names")
     try:
         args = parser.parse_args(argv[:separator])

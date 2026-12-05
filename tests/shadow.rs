@@ -200,6 +200,7 @@ fn typed_expansion_reasons_are_stable_and_select_the_baseline_inventory() {
         (ExpandReason::EmptyBaseline, "empty_baseline"),
         (ExpandReason::SharedInputChanged, "shared_input_changed"),
         (ExpandReason::RemovedModule, "removed_module"),
+        (ExpandReason::RemovedExternalInput, "removed_external_input"),
         (ExpandReason::InventoryChanged, "inventory_changed"),
     ] {
         let mut input = typed_request();
@@ -220,6 +221,16 @@ fn typed_expansion_reasons_are_stable_and_select_the_baseline_inventory() {
                 // Removed modules take precedence over other inventory changes.
                 input.symbols.remove("module:billing.py");
                 input.symbols.remove("closure:tests/test_landing.py");
+                vec!["cancel", "landing", "subprocess"]
+            }
+            ExpandReason::RemovedExternalInput => {
+                input.schema = 3;
+                input
+                    .baseline
+                    .as_mut()
+                    .unwrap()
+                    .symbols
+                    .insert("external:image:app".into(), "v1".into());
                 vec!["cancel", "landing", "subprocess"]
             }
             ExpandReason::InventoryChanged => {
@@ -304,4 +315,89 @@ fn cli_reports_the_build_version() {
             concat!("diffprowl ", env!("CARGO_PKG_VERSION"))
         );
     }
+}
+
+fn external_request() -> Request {
+    serde_json::from_value(serde_json::json!({
+        "schema": 3,
+        "shared": "same",
+        "symbols": {"external:image:app-a": "a1", "external:image:app-b": "b1", "file:tests/data.json": "v1"},
+        "baseline": {
+            "shared": "same",
+            "symbols": {"external:image:app-a": "a1", "external:image:app-b": "b1", "file:tests/data.json": "v1"},
+            "tests": {
+                "a": {"passed": true, "dependencies": ["external:image:app-a"]},
+                "b": {"passed": true, "dependencies": ["external:image:app-b", "file:tests/data.json"]},
+                "both": {"passed": true, "dependencies": ["external:image:app-a", "external:image:app-b"]}
+            }
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_changed_external_digest_selects_only_its_declared_consumers() {
+    assert!(plan(external_request()).unwrap().selected.is_empty());
+    let mut input = external_request();
+    input
+        .symbols
+        .insert("external:image:app-b".into(), "b2".into());
+    let result = plan(input).unwrap();
+    assert!(!result.expand);
+    assert_eq!(result.selected, ["b", "both"]);
+    assert_eq!(result.reasons["b"], "tracked input changed");
+}
+
+#[test]
+fn a_removed_or_added_external_input_expands_with_its_own_reason() {
+    let mut input = external_request();
+    input.symbols.remove("external:image:app-a");
+    let result = plan(input).unwrap();
+    assert_eq!(
+        result.expand_reason,
+        Some(ExpandReason::RemovedExternalInput)
+    );
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["expand_reason"],
+        "removed_external_input"
+    );
+    assert_eq!(result.selected, ["a", "b", "both"]);
+
+    let mut input = external_request();
+    input.symbols.insert("external:queue".into(), "q1".into());
+    assert_eq!(
+        plan(input).unwrap().expand_reason,
+        Some(ExpandReason::InventoryChanged)
+    );
+
+    // A removed module still takes precedence.
+    let mut input = external_request();
+    input.symbols.remove("external:image:app-a");
+    input.symbols.insert("module:x.py".into(), "v1".into());
+    input
+        .baseline
+        .as_mut()
+        .unwrap()
+        .symbols
+        .insert("module:gone.py".into(), "v1".into());
+    assert_eq!(
+        plan(input).unwrap().expand_reason,
+        Some(ExpandReason::RemovedModule)
+    );
+}
+
+#[test]
+fn external_keys_need_schema_3_and_a_name() {
+    let mut input = external_request();
+    input.schema = 2;
+    assert!(plan(input).is_err());
+    for key in ["external:", "external: "] {
+        let mut input = external_request();
+        input.symbols.insert(key.into(), "v1".into());
+        assert!(plan(input).is_err(), "{key}");
+    }
+    // Schema 2 requests are unchanged by schema 3.
+    let mut input = typed_request();
+    input.schema = 3;
+    assert!(plan(input).unwrap().selected.is_empty());
 }
