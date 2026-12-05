@@ -127,24 +127,26 @@ Granularity is the spec file; individual exports are not tracked.
 
 A spec whose closure cannot be resolved statically is unobserved: its cases are
 always selected, with reason `unresolved_import`, and the report lists it in
-`unresolved_imports`. That covers a computed specifier, `createRequire`, a path alias
-or `#imports` entry, a bare specifier with no installed package, a workspace package
-linked into the repository, an import of an untracked or ignored file, and an import
-leaving the repository. Installed packages are not followed: the lockfile and
+`unresolved_imports`. That covers escaped or computed specifiers, indirect loads,
+ambiguous syntax, path aliases, a missing package, a workspace package linked
+into the repository, and imports that may load an ignored or untracked file or
+leave the repository. Installed packages are not followed. The lockfile and
 `node_modules` remain shared inputs.
 
 The configuration file (from `--config`, or Playwright's default names) and every
 relative string literal in it that resolves to a tracked module, such as
 `globalSetup` and `globalTeardown`, form the setup closure. It stays shared, as do
-the closures of setup and teardown projects. When the runner reports setup code the
-configuration closure did not find, the plan expands with
-`unrecognized_global_setup`. A tracked file that no closure reaches stays shared.
+the closures of setup and teardown projects, even if the scope declares consumers
+for those files. Unresolved imports in these projects expand the plan with
+`unresolved_setup_import` and prevent the run from supplying a baseline. When the
+runner reports setup code the configuration closure did not find, the plan expands
+with `unrecognized_global_setup`. A tracked file that no closure reaches stays shared.
 
 **Files read at runtime are invisible to closures.** Test data loaded with
 `fs.readFileSync`, a directory listing, or a file a helper locates by computed path
 is not an import. Declare such a file in `inputs` with its consumers, or leave it
-shared. Never list it as inert. Deleting a spec while keeping a helper only it imported makes that helper
-shared, which expands the next plan.
+shared. Never list it as inert. Deleting a spec while keeping a helper only it
+imported makes that helper shared, which expands the next plan.
 
 Closures depend on the observed list of spec files, which a selective runner would
 take from `playwright test --list`. The observer therefore plans after the run from
@@ -156,10 +158,11 @@ cases per reason.
 
 Documentation, CI summaries and other files that no test reads still change in most
 commits. List them as `inert` globs in a schema 2 scope, for example
-`"inert": ["README.md", "docs/**", "scripts/report/**"]`. Listed files leave the shared
-fingerprint, so a commit that touches only them plans just the cases that are never
-reused. The list is part of the scope fingerprint: review it like code. There are no
-defaults. Workflow files, lockfiles, `docker/` or Compose files and runner
+`"inert": ["README.md", "docs/**", "scripts/report/**"]`. A schema 1 scope that
+includes `inert` is rejected. Listed files leave the shared fingerprint, so a
+commit that touches only them plans just the cases that are never reused. The list
+is part of the scope fingerprint: review it like code. There are no defaults.
+Workflow files, lockfiles, `docker/` or Compose files and runner
 configuration stay shared unless the application lists them. A listed file that a
 spec closure or the setup closure reaches is not inert: the closure wins, and the
 report names the file in `inert_overridden`.
@@ -201,13 +204,17 @@ in `external_inputs` in the report. Values are hashed before they reach any arti
 Names are not special-cased: a component can publish one digest per area with
 names such as `api:billing`. The same mechanism covers those finer keys.
 
+The observer reads the external input file again after the native command exits.
+If the values changed or the file can no longer be read or validated, the
+observation records `inputs_changed_during_run` and writes no baseline.
+
 In a schema 2 scope, consumer lists in `inputs` and `external` hold glob patterns
 over spec paths: `**` crosses directories, `*` and `?` do not. Patterns resolve
 against the observed inventory, and `baseline.json` records the resolved
 dependencies of each case. A pattern that matches no spec gives `unknown_consumer`,
 is listed in `unmatched_consumers`, and no baseline is written. A schema 2 scope
 rejects keys this observer does not know, so an older observer never half-applies
-a newer scope. Schema 1 scopes keep exact group names.
+a newer scope. Schema 1 scopes keep exact group names and reject the `external` key.
 
 Use an immutable, nonsecret runtime identity covering the runner and driver versions,
 device/OS or browser build, app build, backend/fixture revision, and any external
@@ -224,9 +231,12 @@ status. A signal maps to 128 plus the signal number. Exit 2 means only that no
 command was supplied. Problems found before the run, such as an invalid scope, an
 existing output directory, a working directory other than the Git root, or unknown
 options, are recorded as `pre_run_problem` with `expand_reason: "observer_unavailable"`.
-If the report cannot be placed, the problem goes to stderr. Without `python3`, the
-binary runs the command itself and writes the same kind of report. A command that
-cannot be found exits 127, as in a POSIX shell.
+The binary launches and waits for the native command and provides its private
+results directory even without `python3`. Preparation and collection each have
+up to 60 seconds. If either fails, the binary keeps the native status and reports
+that observation was unavailable. The native command has no observer time limit.
+If the report cannot be placed, the problem goes to stderr. A command that cannot
+be found exits 127, as in a POSIX shell.
 
 ## Red runs and serial blocks
 

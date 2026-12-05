@@ -66,7 +66,7 @@ class PlaywrightBrowser(unittest.TestCase):
                         "--",
                         "node_modules/.bin/playwright",
                         "test",
-                        "--config=repeated.config.cjs",
+                        f"--config={root.resolve() / 'repeated.config.cjs'}",
                         "--workers=1",
                     ],
                     cwd=root,
