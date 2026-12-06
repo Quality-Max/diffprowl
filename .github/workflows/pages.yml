@@ -1,9 +1,7 @@
 name: Publish approved site
 
-# The repository is private; the GitHub Pages site is public. Publication is
-# therefore a deliberate act: a designated approver dispatches this workflow
-# for one exact, reviewed main commit. Only the curated site/ directory is
-# uploaded. Nothing else in the repository is ever served.
+# A designated approver dispatches this workflow for one exact, reviewed
+# main commit. GitHub Pages serves only the curated site/ directory.
 
 on:
   workflow_dispatch:
