@@ -5,6 +5,14 @@ consumers pin; see `build.json` in each release for the producing workflow run.
 
 ## [Unreleased]
 
+## [0.3.0]
+
+- First stable release under the DiffProwl name. It includes the Playwright
+  shadow observation, narrowed-run planning, and evidence expiry described
+  in the release candidate section below.
+- Corrected `build.json` to report that the release workflow does not generate
+  signed artifact attestations.
+
 ## [0.3.0-rc.1]
 
 First release with `diffprowl-*` asset names (`diffprowl-linux-x86_64`,

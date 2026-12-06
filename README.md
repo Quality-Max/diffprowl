@@ -537,10 +537,9 @@ releases are never overwritten. `diffprowl --version` identifies the build.
 
 Consumers must pin both the release and the SHA-256 of their platform asset,
 and should check that the asset uploader is `github-actions[bot]` and that
-`build.json` names this workflow and the tagged commit. Signed artifact
-attestations need a public repository or GitHub Enterprise Cloud, so none are
-produced. Alpine package mirrors are not snapshotted: these are identified
-artifacts, not byte-for-byte reproducible builds.
+`build.json` names this workflow and the tagged commit. The release workflow
+does not generate signed artifact attestations. Alpine package mirrors can
+change between runs, so rebuilding can produce different binaries.
 
 `v0.2.0-rc.1` was built manually before this workflow existed. Releases do not
 enable CI test skipping or claim selected/full equivalence.
