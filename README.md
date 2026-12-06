@@ -9,6 +9,10 @@ evidence reuse. No LLMs, embeddings, network clients, application credentials,
 database, or production calls. Cargo needs access to dependencies on the first build;
 the resulting executable runs offline.
 
+Download the stable [DiffProwl v0.3.0](https://github.com/Quality-Max/diffprowl/releases/tag/v0.3.0)
+for Linux x86-64 or macOS arm64. Verify the binary against the release's
+`SHA256SUMS` before using it.
+
 This is a **bounded in-process fixture**, not a QualityMax production integration or
 a safe-to-skip recommendation for the repository's existing CI gates.
 
@@ -18,7 +22,7 @@ Run the existing full test command through `diffprowl observe playwright` or
 `diffprowl observe appium`. The command plans from a previous full run, executes
 the project's normal runner once, and compares its results with the advisory plan.
 The runner controls browsers, devices, workers, retries, and exit status. The
-observer and Playwright reporter ship inside the binary built from this revision.
+observer and Playwright reporter are included in the release binary.
 Use Python 3.11+ and Git on the runner.
 
 See the [setup and scope examples](docs/e2e.md) for Playwright Test (JS/TS)
@@ -522,10 +526,9 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Run `cargo test` before adapter tests: their end-to-end checks use the debug binary.
-The project is a private prototype; see [LICENSE](LICENSE). CI runs these same checks on every
-pull request (`.github/workflows/ci.yml`).
+CI runs these checks on every pull request (`.github/workflows/ci.yml`).
 
-## Pinned candidate builds
+## Release builds
 
 Releases are produced only by `.github/workflows/release.yml`, triggered by a
 `v*` tag on `main` whose version matches `Cargo.toml` and has a `CHANGELOG.md`
@@ -541,13 +544,9 @@ and should check that the asset uploader is `github-actions[bot]` and that
 does not generate signed artifact attestations. Alpine package mirrors can
 change between runs, so rebuilding can produce different binaries.
 
-`v0.2.0-rc.1` was built manually before this workflow existed. Releases do not
-enable CI test skipping or claim selected/full equivalence.
+Releases do not enable CI test skipping or claim selected/full equivalence.
 
 ## Dependency inputs and roadmap
-
-The following adapter features ship from `v0.2.0-rc.2`; they were not included
-in the manually built `v0.2.0-rc.1` artifact.
 
 See [the roadmap](docs/ROADMAP.md) for evidence gates, CI economics, additional
 languages, production fault contracts and the separate 9lives integration.
@@ -648,8 +647,7 @@ campaign. No skipping or provider billing reduction is implied.
 fingerprinting, the planner's three questions, and the selected/full comparison.
 It loads no external assets and carries `noindex`. Open the file locally to view it.
 
-Only `site/` is ever published. This repository is private, while a GitHub Pages
-site on the organization's plan is public, so publication is a deliberate act.
+GitHub Pages serves only the contents of `site/`.
 The `Publish approved site` workflow runs only by manual dispatch from `main`,
 by the user named in the `QMAX_DOCS_APPROVER` repository variable, for one exact
 reviewed commit. Enable Pages with **Source: GitHub Actions** and set that
