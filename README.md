@@ -27,6 +27,8 @@ Use Python 3.11+ and Git on the runner.
 
 See the [setup and scope examples](docs/e2e.md) for Playwright Test (JS/TS)
 and Appium runners that produce JUnit XML, including pytest and WebdriverIO.
+The [Playwright pilot](docs/playwright-pilot.md) shows how to verify a bounded
+plan against a full control and repeat the comparison on fresh servers.
 
 ## Codex prompts for pytest
 
@@ -453,6 +455,13 @@ Coverage, static imports and Python audit hooks have limits, including native or
 subprocess activity and dynamic lookup. Qualify each job against its own full runs
 before using the plans for anything beyond observation. Keep credentials out of
 test IDs, tracked input paths and observer configuration.
+
+### Compare plans across CI runs
+
+Use the [CI observation record](docs/ci-observation.md) to import full pytest
+and Playwright reports into a common format. It preserves the original decision
+so a later expansion cannot hide a missed failure. The [PR study protocol](docs/ci-study-protocol.md)
+defines which attempts count, how to repeat comparisons and how to measure costs.
 
 ### Planner request schemas
 

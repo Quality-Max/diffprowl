@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest_observer as observer
+from observation import ingest
 
 ADAPTER = Path(__file__).resolve().parent
 ENGINE = ADAPTER.parent / "target/debug/diffprowl"
@@ -124,6 +125,37 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(report["expand_reason"], "no_baseline")
         self.assertEqual(report["observed_tests"], 2)
         shutil.copyfile(self.output / "baseline-candidate.json.gz", self.output / "baseline.json.gz")
+
+    def test_ingest_preserves_original_plan_when_a_new_case_fails(self):
+        self.baseline()
+        self.write("tests/test_other.py", "def test_added():\n    assert False\n")
+        self.commit("add a failing case outside the baseline")
+        report = self.observe(pytest_exit=1)
+        self.assertEqual(report["expand_reason"], "collection_changed")
+        self.assertEqual(report["omitted_observed_failures"], [])
+        sample = {
+            "context": {
+                "run_id": 1,
+                "attempt": 1,
+                "pr": 1,
+                "concurrency": 2,
+                "baseline_distance": 1,
+                "engine_sha256": report["engine_sha256"],
+                "collector_sha256": observer.digest(Path(observer.__file__).read_bytes()),
+                "scope_sha256": observer.digest((self.root / "observer.json").read_bytes()),
+                "change_kinds": ["test"],
+            },
+            "report": report,
+            "plan": json.loads((self.output / "plan.json").read_text()),
+            "receipts": json.loads((self.output / "receipts.json").read_text()),
+        }
+        result = ingest([sample])
+        self.assertEqual(result["rejected"], {})
+        (record,) = result["records"]
+        self.assertEqual((record["exit_code"], record["new_tests"]), (1, 1))
+        self.assertEqual(record["native_omitted_failures"], [])
+        self.assertEqual(record["omitted_failures"], [observer.digest(b"tests/test_other.py::test_added")])
+        self.assertNotIn("test_added", json.dumps(record))
 
     def test_typed_plans_preserve_failures_and_expand_on_module_and_collection_changes(self):
         self.baseline()

@@ -5,6 +5,12 @@ consumers pin; see `build.json` in each release for the producing workflow run.
 
 ## [Unreleased]
 
+- Added an offline [CI observation importer](docs/ci-observation.md) for pytest
+  and Playwright. It separates missing comparisons from zero omissions and
+  checks observed failures against the original plan before expansion.
+- Added an offline Playwright comparison helper and [pilot results](docs/playwright-pilot.md)
+  from three repeated pairs and a separate failing control.
+
 ## [0.3.0]
 
 - First stable release under the DiffProwl name. It includes the Playwright
