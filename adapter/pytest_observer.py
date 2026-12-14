@@ -346,6 +346,8 @@ class ImportGraph:
                 for alias in node.names:
                     if alias.name == "*":
                         self.star_imported.add(self.modules.get(base, base))
+                        # __all__ can expose cached submodules without an explicit import.
+                        self.startup_supported = False
                     elif base:
                         found.update(self._resolve(base + "." + alias.name, path))
             elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
@@ -384,11 +386,13 @@ class ImportGraph:
                 self.startup_supported = False
             record(node, deferred if lazy else eager)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                arguments = node.args
-                # Decorators, defaults and annotations evaluate at definition time.
-                for item in [*getattr(node, "decorator_list", []), *arguments.defaults, *arguments.kw_defaults]:
-                    if item is not None:
-                        work.append((item, lazy))
+                # Follow defaults and annotations even if annotation evaluation is delayed.
+                work.append((node.args, lazy))
+                if not isinstance(node, ast.Lambda):
+                    work.extend((item, lazy) for item in node.decorator_list)
+                    work.extend((item, lazy) for item in getattr(node, "type_params", ()))
+                    if node.returns is not None:
+                        work.append((node.returns, lazy))
                 body = node.body if isinstance(node.body, list) else [node.body]
                 work.extend((item, True) for item in body)
             else:

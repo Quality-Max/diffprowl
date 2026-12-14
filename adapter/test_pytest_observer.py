@@ -159,15 +159,24 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(report["omitted_observed_failures"], [])
 
     def test_unsupported_startup(self):
-        for source in ("from importlib import import_module as load\nload(name)", "invalid syntax!"):
-            self.write("reader.py", "VALUE = open('value.txt').read()")
-            self.write("tests/test_other.py", "import reader")
-            self.write("tests/test_registry.py", source)
-            inputs = observer.merge_inputs(self.output)
-            inputs["readers"].add(("value.txt", "reader.py", "tests/test_other.py"))
-            blobs = ["reader.py", "tests/test_other.py", "tests/test_registry.py", "value.txt"]
-            observer.attach_startup(self.root, blobs, ["tests/test_other.py::test_other", REGISTRY], inputs)
-            self.assertIn("value.txt", inputs["session"]["files"])
+        self.write("pkg/__init__.py", "__all__ = ['reader']")
+        self.write("pkg/reader.py", "VALUE = open('value.txt').read()")
+        self.write("tests/test_other.py", "import pkg.reader")
+        blobs = ["pkg/__init__.py", "pkg/reader.py", "tests/test_other.py", "tests/test_registry.py", "value.txt"]
+        for source in (
+            "from importlib import import_module as load\nload(name)",
+            "invalid syntax!",
+            "def f(x: __import__('pkg.reader').reader.VALUE): pass",
+            "async def f() -> __import__('pkg.reader').reader.VALUE: pass",
+            "from pkg import *\nassert reader.VALUE",
+            "from unknown import *",
+        ):
+            with self.subTest(source=source):
+                self.write("tests/test_registry.py", source)
+                inputs = observer.merge_inputs(self.output)
+                inputs["readers"].add(("value.txt", "pkg/reader.py", "tests/test_other.py"))
+                observer.attach_startup(self.root, blobs, ["tests/test_other.py::test_other", REGISTRY], inputs)
+                self.assertIn("value.txt", inputs["session"]["files"])
 
     def test_incompatible_worker_inputs(self):
         self.output.mkdir()

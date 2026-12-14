@@ -47,8 +47,9 @@ Worker evidence missing the reader field is incompatible.
 Only direct main-thread module reads during test collection with a matching
 repository module name and import path qualify. Follow static imports including
 deferred ones transitively. Multiple owners, unproven paths, conftest or
-boot consumers, parse failures and recognized dynamic imports keep session
-scope. Pre-collection reads remain shared. The extra graph requires another
+boot consumers, parse failures, wildcard imports and recognized dynamic imports
+(including those in function annotations) keep session scope. Pre-collection
+reads remain shared. The extra graph requires another
 parse of tracked Python sources. Arbitrary plugin behavior, runtime aliases
 and shared mutable state cannot be proved from static imports. Keep the
 experiment off pending recovery of the original pairs and fresh full runs
