@@ -54,6 +54,12 @@ Conflicting attempts excluded: 0. Import rejections: {}.
 """,
         )
 
+    def test_ignores_json_named_subdirectory(self):
+        self.write("batch.json", ingest([pytest_sample()]))
+        (self.directory / "archive.json").mkdir()
+        self.write("archive.json/invalid.json", {})
+        self.assertEqual(json.loads(self.cli())["totals"]["attempts"], 1)
+
     def test_shuffled_batches_and_retries(self):
         first = playwright_sample()
         first["report"].update(selected=[A, B], expand_reason="collection_changed")

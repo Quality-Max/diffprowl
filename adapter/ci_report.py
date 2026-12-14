@@ -92,7 +92,7 @@ def load(directory):
     attempts = {}
     rejected = Counter()
     for path in directory.iterdir():
-        if path.suffix != ".json":
+        if path.suffix != ".json" or path.is_dir():
             continue
         batch = json.loads(path.read_bytes())
         require(count(batch["schema"]) == 1 and isinstance(batch["records"], list))
