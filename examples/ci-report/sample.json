@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "records": [
+    {
+      "schema": 1,
+      "runner": "playwright",
+      "run_id": 42,
+      "attempt": 1,
+      "pr": 7,
+      "concurrency": 2,
+      "engine_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "collector_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "scope_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "baseline_distance": 1,
+      "change_kinds": [
+        "source"
+      ],
+      "head_commit": "1111111111111111111111111111111111111111",
+      "complete": true,
+      "expand_reason": null,
+      "baseline_commit": "2222222222222222222222222222222222222222",
+      "observed": 2,
+      "observed_ids": null,
+      "selected": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "planned_before_run": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "new_tests": 0,
+      "opaque_tests": null,
+      "not_run": 0,
+      "exit_code": 1,
+      "failures": [
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "native_omitted_failures": [
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "omitted_failures": [
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "timings": {
+        "planning_seconds": 0.3,
+        "export_seconds": null,
+        "full_run_seconds": 10,
+        "full_run_source": "observer"
+      }
+    }
+  ],
+  "rejected": {},
+  "lane": "demo",
+  "version": "v1"
+}

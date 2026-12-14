@@ -298,6 +298,15 @@ fn cli() -> Result<i32> {
             Ok(0)
         }
         Some("observe") => observe(&args[1..]),
+        Some("report") => run_adapter(
+            "python3",
+            "ci_report.py",
+            serde_json::json!({
+                "ci_report.py": include_str!("../adapter/ci_report.py"),
+                "observation.py": include_str!("../adapter/observation.py"),
+            }),
+            &args[1..],
+        ),
         Some("qualify") => qualify(&args[1..]),
         Some("shadow-plan") if args.len() == 2 => {
             let request = read_json(Path::new(&args[1]))?;
@@ -348,7 +357,7 @@ fn cli() -> Result<i32> {
         }
         Some("help" | "--help" | "-h") | None => {
             println!(
-                "diffprowl demo OUTPUT_DIR [SEEDS=32] [REPETITIONS=25]\ndiffprowl run OUTPUT_DIR DEFECT [SEEDS=32] [BASELINE_EVIDENCE.json]\ndiffprowl replay REPLAY.json\ndiffprowl shadow-plan REQUEST.json\ndiffprowl observe <playwright|appium> --scope SCOPE.json --output NEW_DIR [--baseline BASELINE.json] [--runtime-id ID] [--external-inputs NAMES.json] [--observation-time UNIX_SECONDS] [--identities NEW_PRIVATE_FILE] -- FULL_COMMAND ...\ndiffprowl qualify REPOSITORY SCOPE.json CAMPAIGN.json OUTPUT_DIR [--python PYTHON] [--timeout SECONDS] [--full-every N]\n\nDefects: none, double_release, missing_authorization, lost_cancellation, double_settlement, duplicate_submission\nExit codes: 0 success/matching replay, 1 detected regression or failed experiment, 2 invalid input/I/O.\nobserve exits with the observed command's status; 2 only when no command follows --.\nLocal fixture only. Evidence is trusted local input, not a signed CI attestation."
+                "diffprowl demo OUTPUT_DIR [SEEDS=32] [REPETITIONS=25]\ndiffprowl run OUTPUT_DIR DEFECT [SEEDS=32] [BASELINE_EVIDENCE.json]\ndiffprowl replay REPLAY.json\ndiffprowl shadow-plan REQUEST.json\ndiffprowl observe <playwright|appium> --scope SCOPE.json --output NEW_DIR [--baseline BASELINE.json] [--runtime-id ID] [--external-inputs NAMES.json] [--observation-time UNIX_SECONDS] [--identities NEW_PRIVATE_FILE] -- FULL_COMMAND ...\ndiffprowl report DIRECTORY [--format json|markdown] [--case-hash SHA256]\ndiffprowl qualify REPOSITORY SCOPE.json CAMPAIGN.json OUTPUT_DIR [--python PYTHON] [--timeout SECONDS] [--full-every N]\n\nDefects: none, double_release, missing_authorization, lost_cancellation, double_settlement, duplicate_submission\nExit codes: 0 success/matching replay, 1 detected regression or failed experiment, 2 invalid input/I/O.\nobserve exits with the observed command's status; 2 only when no command follows --.\nLocal fixture only. Evidence is trusted local input, not a signed CI attestation."
             );
             Ok(0)
         }
