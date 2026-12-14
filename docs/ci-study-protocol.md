@@ -140,6 +140,9 @@ a known-failure replay separately. Never add seeded faults to the PR denominator
 
 ## Account for costs
 
+The [paired cost calculator](paired-costs.md) applies these rules offline to a
+private ledger. Its worked examples use synthetic timings.
+
 Record per-arm process-tree CPU seconds and elapsed seconds independently.
 Measure end-to-end job time separately from the pytest interval. Include startup
 once. Charge concurrent work by the union of wall intervals and by actual CPU.
