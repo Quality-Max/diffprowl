@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from e2e import ObservationError, classify_command, junit, playwright
+from observation import ingest
 
 ENGINE = Path(__file__).resolve().parents[1] / "target/debug/diffprowl"
 FAKE_PLAYWRIGHT = Path(__file__).with_name("fake_playwright.py")
@@ -101,6 +102,30 @@ class ExternalInputs(FakePlaywrightRepository):
         "external": {"image:app-a": ["tests/a-*.spec.ts"], "image:app-b": ["tests/b-*.spec.ts"]},
     }
     STACK = {"image:app-a": "sha256:aaaa-private-digest", "image:app-b": "sha256:bbbb-private-digest"}
+
+    def test_ingest_real_observer_output_with_failures_outside_the_plan(self):
+        self.observe("base", external=self.STACK)
+        report, _ = self.selected_groups("red", "base", external=self.STACK, FAKE_FAIL="tests/a-cart.spec.ts:adds")
+        inventory = list(json.loads((self.work / "red.names.json").read_text()))
+        context = {
+            "run_id": 1,
+            "attempt": 1,
+            "pr": 1,
+            "concurrency": 1,
+            "baseline_distance": 0,
+            "engine_sha256": "a" * 64,
+            "collector_sha256": "b" * 64,
+            "scope_sha256": "c" * 64,
+            "change_kinds": ["other"],
+        }
+        result = ingest([{"report": report, "context": context, "observed_ids": inventory}])
+        self.assertEqual(result["rejected"], {})
+        (record,) = result["records"]
+        self.assertEqual((record["exit_code"], record["observed"]), (1, 8))
+        self.assertEqual(record["observed_ids"], sorted(inventory))
+        self.assertEqual(record["planned_before_run"], [])
+        self.assertEqual(len(record["omitted_failures"]), 2)
+        self.assertEqual(record["omitted_failures"], report["failures"])
 
     def test_a_changed_digest_selects_only_its_declared_consumers(self):
         base, _ = self.selected_groups("base", external=self.STACK)
