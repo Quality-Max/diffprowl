@@ -9,7 +9,7 @@ evidence reuse. No LLMs, embeddings, network clients, application credentials,
 database, or production calls. Cargo needs access to dependencies on the first build;
 the resulting executable runs offline.
 
-Download the stable [DiffProwl v0.3.0](https://github.com/Quality-Max/diffprowl/releases/tag/v0.3.0)
+Download the stable [DiffProwl v0.4.0](https://github.com/Quality-Max/diffprowl/releases/tag/v0.4.0)
 for Linux x86-64 or macOS arm64. Verify the binary against the release's
 `SHA256SUMS` before using it.
 
