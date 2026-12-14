@@ -5,6 +5,16 @@ consumers pin; see `build.json` in each release for the producing workflow run.
 
 ## [Unreleased]
 
+## [0.4.0]
+
+- Added [offline CI reports](docs/ci-report.md) in JSON and Markdown. Run
+  `diffprowl report DIRECTORY` to summarize observations and look up missed
+  cases by hash. Directories with a `.json` suffix are ignored.
+- Fixed missed pytest dependencies when multiple tests reuse a cached module
+  that reads a resource during collection. Startup reads stay session-wide by
+  default. The [opt-in experiment](docs/startup-reads.md) keeps them shared for
+  wildcard imports and recognized dynamic imports, including in annotations.
+  Rebuild pytest baselines before comparing modes. Full test execution continues.
 - Added an offline [CI observation importer](docs/ci-observation.md) for pytest
   and Playwright. It separates missing comparisons from zero omissions and
   checks observed failures against the original plan before expansion.
