@@ -283,7 +283,7 @@ class ImportGraph:
     files coverage cannot observe (tests, conftests, scripts) it is always followed.
     """
 
-    def __init__(self, root, blobs, indexed=()):
+    def __init__(self, root, blobs, indexed=(), *, startup=False):
         self.paths = sorted(path for path in blobs if path.endswith(".py"))
         self.index = {path: number for number, path in enumerate(self.paths)}
         self.modules = {}
@@ -293,6 +293,7 @@ class ImportGraph:
         indexed = set(indexed)
         # Paths of modules some tracked file star-imports.
         self.star_imported = set()
+        self.startup_supported = startup and len(self.modules) == len(self.paths)
         self.edges, self.deferred = [], []
         for path in self.paths:
             eager, deferred = self._imports(root, path)
@@ -315,7 +316,7 @@ class ImportGraph:
                 path = self.modules.get(base + ".".join(parts[:length]))
                 if path:
                     found.append(path)
-            if found:
+            if found and not self.startup_supported:
                 break
         return found
 
@@ -324,6 +325,7 @@ class ImportGraph:
             tree = ast.parse((root / path).read_bytes())
         except (SyntaxError, ValueError, OSError):
             # Unparseable: nothing is known, so nothing is narrowed either.
+            self.startup_supported = False
             return set(), set()
         eager, deferred = set(), set()
         # Both a/b/c.py and a/b/__init__.py resolve relative imports from a.b.
@@ -344,6 +346,8 @@ class ImportGraph:
                 for alias in node.names:
                     if alias.name == "*":
                         self.star_imported.add(self.modules.get(base, base))
+                        # __all__ can expose cached submodules without an explicit import.
+                        self.startup_supported = False
                     elif base:
                         found.update(self._resolve(base + "." + alias.name, path))
             elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
@@ -361,13 +365,34 @@ class ImportGraph:
         work = [(tree, False)]
         while work:
             node, lazy = work.pop()
+            if (
+                self.startup_supported
+                and isinstance(node, (ast.Name, ast.Attribute, ast.alias))
+                and (getattr(node, "id", None) or getattr(node, "attr", None) or getattr(node, "name", None))
+                in {
+                    "import_module",
+                    "__import__",
+                    "modules",
+                    "exec",
+                    "eval",
+                    "spec_from_file_location",
+                    "run_module",
+                    "run_path",
+                    "sys",
+                    "importlib",
+                    "pytest_plugins",
+                }
+            ):
+                self.startup_supported = False
             record(node, deferred if lazy else eager)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                arguments = node.args
-                # Decorators, defaults and annotations evaluate at definition time.
-                for item in [*getattr(node, "decorator_list", []), *arguments.defaults, *arguments.kw_defaults]:
-                    if item is not None:
-                        work.append((item, lazy))
+                # Follow defaults and annotations even if annotation evaluation is delayed.
+                work.append((node.args, lazy))
+                if not isinstance(node, ast.Lambda):
+                    work.extend((item, lazy) for item in node.decorator_list)
+                    work.extend((item, lazy) for item in getattr(node, "type_params", ()))
+                    if node.returns is not None:
+                        work.append((node.returns, lazy))
                 body = node.body if isinstance(node.body, list) else [node.body]
                 work.extend((item, True) for item in body)
             else:
@@ -644,7 +669,7 @@ class InputRecorder:
     processes started.
 
     Call-phase events belong to that test, and collection-time events to the
-    test file being imported. Setup and teardown events are session inputs:
+    test file being imported, except resource reads which default to session scope. Setup and teardown events are session inputs:
     a cached fixture runs only for its first consumer. Start-up imports
     (conftests, plugins) are recorded separately as boot modules.
     """
@@ -655,7 +680,9 @@ class InputRecorder:
     PROCESSES = frozenset({"subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn"})
     SOURCE_LIMIT = 200
 
-    def __init__(self, root, name):
+    def __init__(self, root, name, startup=False):
+        self.startup = startup
+        self.readers = set()
         self.root = str(root) + os.sep
         self.name = name
         self.current = None
@@ -733,6 +760,22 @@ class InputRecorder:
             # coverage (tests/ and scripts/ are omitted) nor static closure sees.
             (self.boot_modules if booting else target["modules"]).add(relative)
             return
+        if self.collecting and not self.current:
+            # First importer is not necessarily the only consumer of cached state.
+            if self.startup and threading.current_thread() is threading.main_thread():
+                frame = sys._getframe(1)
+                while frame and frame.f_globals.get("__name__") in {__name__, "pathlib", "pathlib._local"}:
+                    frame = frame.f_back
+                if frame and frame.f_code.co_name == "<module>":
+                    owner = self.relative(frame.f_code.co_filename)
+                    if (
+                        owner
+                        and owner.endswith(".py")
+                        and frame.f_globals.get("__name__") == owner[:-3].replace("/", ".")
+                    ):
+                        self.readers.add((relative, owner, self.collecting))
+                        return
+            target = self.session
         if self.current and importing:
             # A module imported during a test can cache resources for later tests.
             target = self.session
@@ -831,6 +874,7 @@ class InputRecorder:
                 output / f"inputs-{self.name}.json",
                 {
                     "schema": SCHEMA,
+                    "readers": sorted(self.readers),
                     "session": plain(self.session),
                     "boot_modules": sorted(self.boot_modules),
                     "opaque_sources": sorted(self.opaque_sources),
@@ -844,6 +888,7 @@ class InputRecorder:
 
 
 def pytest_addoption(parser):
+    parser.addoption("--diffprowl-startup-reads", action="store_true")
     parser.addoption("--diffprowl-output", "--panthera-output", default=str(DEFAULT_OUTPUT))
 
 
@@ -851,7 +896,9 @@ def pytest_configure(config):
     workerinput = getattr(config, "workerinput", None)
     if workerinput is None:
         config.pluginmanager.register(Recorder(), "diffprowl-receipts")
-    recorder = InputRecorder(config.rootpath, workerinput["workerid"] if workerinput else "main")
+    recorder = InputRecorder(
+        config.rootpath, workerinput["workerid"] if workerinput else "main", config.getoption("diffprowl_startup_reads")
+    )
     sys.addaudithook(recorder.audit)
     config.pluginmanager.register(recorder, "diffprowl-inputs")
 
@@ -866,6 +913,7 @@ def merge_inputs(output):
         "boot_modules": set(),
         "opaque_sources": set(),
         "scoped_phases": set(),
+        "readers": set(),
         "processes": set(),
         "collected": {},
         "tests": {},
@@ -882,10 +930,11 @@ def merge_inputs(output):
 
     for path in paths:
         value = json.loads(path.read_text())
-        if value.get("schema") != SCHEMA:
+        if value.get("schema") != SCHEMA or "readers" not in value:
             merged["session"]["opaque"] = True
             merged["opaque_sources"].add("input evidence incompatible")
             continue
+        merged["readers"].update(map(tuple, value["readers"]))
         combine(merged["session"], value["session"])
         merged["boot_modules"].update(value["boot_modules"])
         merged["opaque_sources"].update(value["opaque_sources"])
@@ -895,6 +944,32 @@ def merge_inputs(output):
             for key, item in value[group].items():
                 combine(merged[group].setdefault(key, _empty_inputs()), item)
     return merged
+
+
+def attach_startup(root, blobs, tests, inputs):
+    if not inputs["readers"]:
+        return
+    # Include deferred imports at every hop, even in indexed modules.
+    graph = ImportGraph(root, blobs, startup=True)
+    reach = {path: graph.closure_of([path]) for path in {node.split("::")[0] for node in tests}}
+    shared = graph.closure_of(inputs["boot_modules"] | {p for p in graph.paths if Path(p).name == "conftest.py"})
+    owners = {}
+    for resource, owner, _ in inputs["readers"]:
+        owners.setdefault(resource, set()).add(owner)
+    for resource, owner, collector in inputs["readers"]:
+        bit = 1 << graph.index[owner] if owner in graph.index else 0
+        if (
+            not graph.startup_supported
+            or len(owners[resource]) != 1
+            or not reach.get(collector, 0) & bit
+            or shared & bit
+            or resource in inputs["session"]["files"]
+        ):
+            inputs["session"]["files"].add(resource)
+            continue
+        for path, mask in reach.items():
+            if mask & bit:
+                inputs["collected"].setdefault(path, _empty_inputs())["files"].add(resource)
 
 
 def dependencies(data_path, root, state, tests, inputs=None, graph=None, scoped_phases=None):
@@ -945,6 +1020,7 @@ def dependencies(data_path, root, state, tests, inputs=None, graph=None, scoped_
         raise ValueError("per-test coverage contexts missing")
     if blobs is not None:
         inputs = inputs or merge_inputs(Path("/nonexistent"))
+        attach_startup(root, blobs, tests, inputs)
         inputs["session"]["modules"] |= shared_modules
         graph = graph or ImportGraph(root, blobs, ranges_by_file)
         session = session_inputs(inputs, blobs)

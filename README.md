@@ -9,7 +9,7 @@ evidence reuse. No LLMs, embeddings, network clients, application credentials,
 database, or production calls. Cargo needs access to dependencies on the first build;
 the resulting executable runs offline.
 
-Download the stable [DiffProwl v0.3.0](https://github.com/Quality-Max/diffprowl/releases/tag/v0.3.0)
+Download the stable [DiffProwl v0.4.0](https://github.com/Quality-Max/diffprowl/releases/tag/v0.4.0)
 for Linux x86-64 or macOS arm64. Verify the binary against the release's
 `SHA256SUMS` before using it.
 
@@ -462,6 +462,10 @@ Use the [CI observation record](docs/ci-observation.md) to import full pytest
 and Playwright reports into a common format. It preserves the original decision
 so a later expansion cannot hide a missed failure. The [PR study protocol](docs/ci-study-protocol.md)
 defines which attempts count, how to repeat comparisons and how to measure costs.
+
+Run `diffprowl report DIRECTORY --format markdown` for an offline summary of
+normalized batches. See the [CI report guide](docs/ci-report.md) for JSON,
+private failure lookup and a runnable synthetic example.
 
 ### Planner request schemas
 

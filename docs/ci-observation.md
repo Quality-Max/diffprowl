@@ -94,3 +94,6 @@ the case. Inspect `omitted_failures` for that comparison. A decision to run
 everything from the outset already covers new cases. A cold or incomplete run
 has **null** normalized omissions even when a native report gives an empty
 list. Separate full expansions from bounded decisions when measuring detection.
+
+Use the [offline CI report](ci-report.md) to aggregate these batches. Supply
+optional lane and version labels on the batch envelope.

@@ -119,6 +119,84 @@ class ObserverTests(unittest.TestCase):
         if not finish_exit:
             return json.loads((self.output / "report.json").read_text())
 
+    def startup_replay(self, first, enabled=True, ambiguous=False):
+        if enabled:
+            self.arguments.append("--diffprowl-startup-reads")
+        self.write("value.txt", "green")
+        self.write("reader.py", "from pathlib import Path\nVALUE = Path('value.txt').read_text()\n")
+        self.write("bridge.py", "from reader import VALUE\n")
+        if ambiguous:
+            self.write("second.py", "VALUE = open('value.txt').read()\n")
+            self.write("bridge.py", "import second\nfrom reader import VALUE\n")
+        for path, module in zip(("other", "registry"), (first, "bridge" if first == "reader" else "reader")):
+            self.write(
+                f"tests/test_{path}.py",
+                f"import {module}\nimport service\ndef test_value():\n    assert service.a() and {module}.VALUE == 'green'\n",
+            )
+        self.write("tests/test_z.py", "import other\ndef test_z():\n    assert other.unrelated() == 2\n")
+        self.commit("startup base")
+        base = self.observe()
+        self.assertTrue(base["complete"])
+        if enabled:
+            readers = observer.merge_inputs(self.output)["readers"]
+            self.assertIn(("value.txt", "reader.py", "tests/test_other.py"), readers)
+        shutil.copyfile(self.output / "baseline-candidate.json.gz", self.output / "baseline.json.gz")
+        self.write("value.txt", "red")
+        self.commit("change resource")
+        report = self.observe(pytest_exit=1)
+        self.assertTrue(report["complete"])
+        phases = json.loads((self.output / "receipts.json").read_text())["tests"]
+        failures = {
+            (node, phase)
+            for node, outcomes in phases.items()
+            for phase, outcome in outcomes.items()
+            if outcome == "failed"
+        }
+        consumers = {"tests/test_other.py::test_value", "tests/test_registry.py::test_value"}
+        self.assertEqual(failures, {(node, "call") for node in consumers})
+        self.assertEqual(len(phases), 3)
+        self.assertEqual(set(report["selected"]), consumers if enabled and not ambiguous else set(phases))
+        self.assertEqual(report["omitted_observed_failures"], [])
+
+    def test_unsupported_startup(self):
+        self.write("pkg/__init__.py", "__all__ = ['reader']")
+        self.write("pkg/reader.py", "VALUE = open('value.txt').read()")
+        self.write("tests/test_other.py", "import pkg.reader")
+        blobs = ["pkg/__init__.py", "pkg/reader.py", "tests/test_other.py", "tests/test_registry.py", "value.txt"]
+        for source in (
+            "from importlib import import_module as load\nload(name)",
+            "invalid syntax!",
+            "def f(x: __import__('pkg.reader').reader.VALUE): pass",
+            "async def f() -> __import__('pkg.reader').reader.VALUE: pass",
+            "from pkg import *\nassert reader.VALUE",
+            "from unknown import *",
+        ):
+            with self.subTest(source=source):
+                self.write("tests/test_registry.py", source)
+                inputs = observer.merge_inputs(self.output)
+                inputs["readers"].add(("value.txt", "pkg/reader.py", "tests/test_other.py"))
+                observer.attach_startup(self.root, blobs, ["tests/test_other.py::test_other", REGISTRY], inputs)
+                self.assertIn("value.txt", inputs["session"]["files"])
+
+    def test_incompatible_worker_inputs(self):
+        self.output.mkdir()
+        (self.output / "inputs-main.json").write_text(json.dumps({"schema": observer.SCHEMA}))
+        inputs = observer.merge_inputs(self.output)
+        self.assertTrue(inputs["session"]["opaque"])
+        self.assertFalse(inputs["processes"])
+
+    def test_direct_first(self):
+        self.startup_replay("reader")
+
+    def test_transitive_first(self):
+        self.startup_replay("bridge")
+
+    def test_default_startup(self):
+        self.startup_replay("reader", enabled=False)
+
+    def test_ambiguous_startup(self):
+        self.startup_replay("reader", ambiguous=True)
+
     def baseline(self):
         report = self.observe()
         self.assertTrue(report["complete"], report)
