@@ -5,6 +5,14 @@ consumers pin; see `build.json` in each release for the producing workflow run.
 
 ## [Unreleased]
 
+## [0.4.1]
+
+- Added an offline [paired pytest cost calculator](docs/paired-costs.md).
+  Run `python3 adapter/paired_costs.py PRIVATE_LEDGER.json` from the source
+  checkout with Python 3.11+. It separates measured experiment costs from
+  modeled CPU and elapsed time, preserves decimal precision at break-even,
+  and reports unknown results when comparisons are incomplete.
+
 ## [0.4.0]
 
 - Added [offline CI reports](docs/ci-report.md) in JSON and Markdown. Run
