@@ -57,6 +57,39 @@ class PairedCosts(unittest.TestCase):
         self.assertEqual(result["paired_net_seconds"][0]["cpu_seconds"], dict(min=-11, median=0, max=25))
         self.assertTrue(result["projected"]["cpu_seconds"]["sampled_break_even"])
 
+    def test_decimal_break_even_preserves_a_small_real_loss(self):
+        data = study()
+        data["initial_profile"] = cost(0, 0.1)
+        data["refreshes"] = [cost(0, 0.2)]
+        for pair in data["pairs"]:
+            pair["full"] = cost(60.3, 60.3)
+            pair["trial"] = cost(60, 60)
+            pair["preparation"] = cost(0.3, 0)
+        result = analyze(data)
+        for metric in ("cpu_seconds", "wall_seconds"):
+            summary = result["projected"][metric]
+            self.assertEqual(summary["sampled_net_seconds"], 0)
+            self.assertTrue(summary["sampled_break_even"])
+            self.assertTrue(summary["cohort_break_even"])
+        for pair in data["pairs"]:
+            pair["preparation"]["cpu_seconds"] = 0.300000000000001
+        loss = analyze(data)["projected"]["cpu_seconds"]
+        self.assertLess(loss["sampled_net_seconds"], 0)
+        self.assertFalse(loss["sampled_break_even"])
+
+    def test_cli_preserves_decimal_precision_from_ledger(self):
+        data = study()
+        for pair in data["pairs"]:
+            pair["full"]["cpu_seconds"] = 55.0
+        # A float parser would round this full cost up to the break-even point.
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = Path(folder) / "study.json"
+            ledger.write_text(json.dumps(data).replace("55.0", "54.999999999999999"))
+            output = subprocess.check_output([sys.executable, Path(__file__).with_name("paired_costs.py"), ledger])
+        summary = json.loads(output)["projected"]["cpu_seconds"]
+        self.assertEqual(summary["sampled_net_seconds"], -1e-15)
+        self.assertFalse(summary["sampled_break_even"])
+
     def test_all_fallbacks_charge_full_and_preparation_but_never_audit(self):
         data = study(["full"] * 5, (1, 5))
         for pair in data["pairs"]:

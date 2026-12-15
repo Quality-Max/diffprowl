@@ -52,7 +52,9 @@ cost, plus another full cost on every fifth bounded plan. A fallback uses the
 ordinary full cost once. Deduct execution, preparation, audit and shared costs
 from ordinary full cost for each pair before computing the median and range.
 
-The sampled net sums the medians for the reserved positions. Missing repeats,
+The sampled net sums the medians for the reserved positions. The calculator
+keeps decimal inputs and shared costs exact until it decides break-even.
+Zero counts as break-even. Any negative net counts as a loss. Missing repeats,
 disagreements and unknown required costs prevent a break-even conclusion.
 The break-even shared cost per PR is the largest average shared charge those
 positions could absorb. A negative value means even free profiling would leave

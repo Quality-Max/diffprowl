@@ -1,6 +1,8 @@
 """Offline protocol 1 paired costs. See docs/paired-costs.md for the private input contract."""
 
 import argparse
+from decimal import Decimal
+from fractions import Fraction
 import json
 import math
 from pathlib import Path
@@ -18,13 +20,20 @@ def require(ok):
 
 def seconds(cost, metric):
     value = cost[metric]
-    require(value is None or (type(value) in (float, int) and math.isfinite(value) and value >= 0))
-    return value
+    if value is None:
+        return None
+    require(type(value) in (float, int, Decimal) and math.isfinite(value) and (value == 0 or float(value) > 0))
+    # Keep decimal timings and per-PR shares exact until the break-even decision.
+    return Fraction(str(value) if type(value) is float else value)
 
 
 def total(costs, metric):
     values = [seconds(cost, metric) for cost in costs]
-    return None if None in values else math.fsum(values)
+    return None if None in values else sum(values)
+
+
+def report_seconds(value):
+    return None if value is None else float(value)
 
 
 def matched(pair):
@@ -103,20 +112,25 @@ def analyze(study):
 
     for metric, summary in projected.items():
         values = [row[metric]["median"] for row in results if "median" in row[metric]]
-        net = math.fsum(values) if len(values) == len(slots) else None
+        net = sum(values) if len(values) == len(slots) else None
+        share = summary["shared_per_pr"]
         summary.update(
+            shared_per_pr=report_seconds(share),
             measured_positions=len(values),
-            sampled_net_seconds=net,
-            break_even_shared_per_pr_seconds=None if net is None else summary["shared_per_pr"] + net / len(slots),
+            sampled_net_seconds=report_seconds(net),
+            break_even_shared_per_pr_seconds=None if net is None else float(share + net / len(slots)),
             sampled_break_even=None if net is None else net >= 0,
             cohort_break_even=None if len(slots) != len(plans) or net is None else net >= 0,
         )
+        for row in results:
+            if "median" in row[metric]:
+                row[metric] = {key: float(value) for key, value in row[metric].items()}
     return dict(
         schema=1,
         cohort_size=len(plans),
         audit_positions=audits,
         refresh_count=None if refreshes is None else len(refreshes),
-        actual_experiment={metric: total(actual, metric) for metric in METRICS},
+        actual_experiment={metric: report_seconds(total(actual, metric)) for metric in METRICS},
         projected=projected,
         paired_net_seconds=results,
     )
@@ -127,9 +141,9 @@ def main():
     parser.add_argument("ledger", type=Path)
     args = parser.parse_args()
     try:
-        result = analyze(json.loads(args.ledger.read_bytes()))
+        result = analyze(json.loads(args.ledger.read_bytes(), parse_float=Decimal))
         print(json.dumps(result, sort_keys=True, indent=2, allow_nan=False))
-    except (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
         parser.exit(2, "Invalid or unreadable paired study\n")
 
 
