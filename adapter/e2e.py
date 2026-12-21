@@ -759,7 +759,10 @@ def finish(args, state, directory, code, elapsed):
             and not resolve_unmatched(unmatched, {c["group"] for c in state.old["cases"].values()})
         )
     ):
-        reason, reusable = "unknown_consumer", False
+        # A partial inventory alone cannot distinguish an absent consumer from a typo.
+        if not (state.narrowed and reason == "no_baseline"):
+            reason = "unknown_consumer"
+        reusable = False
     elif complete and problems:
         reason, reusable = problems[0], False
     elif complete and not reason:
