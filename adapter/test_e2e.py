@@ -567,6 +567,23 @@ class NarrowedInvocations(FakePlaywrightRepository):
         self.base = self.observe("base")
         self.assertEqual((self.base["observed"], self.base["expand_reason"]), (6, "no_baseline"))
 
+    def test_narrowed_run_without_baseline_keeps_unmatched_consumers_as_diagnostics(self):
+        scope = {**self.SCOPE, "inputs": {"tests/data.txt": ["tests/b.spec.ts"]}}
+        self.commit({"scope.json": json.dumps(scope)})
+        report = self.observe("cold", runner_args=["--grep=smoke"])
+        self.assertEqual(report["unmatched_consumers"], ["tests/b.spec.ts"])
+        self.assertEqual(report["expand_reason"], "no_baseline")
+        self.assertEqual(len(report["selected"]), report["observed"])
+        self.assertFalse((self.work / "cold/baseline.json").exists())
+
+    def test_full_baseline_resolves_consumers_outside_the_grep_selection(self):
+        scope = {**self.SCOPE, "inputs": {"tests/data.txt": ["tests/b.spec.ts"]}}
+        self.commit({"scope.json": json.dumps(scope)})
+        self.observe("full")
+        report = self.observe("filtered", "full", runner_args=["--grep=smoke"])
+        self.assertIsNone(report["expand_reason"])
+        self.assertEqual(report["selected"], [])
+
     def test_a_full_baseline_plans_project_and_grep_narrowed_runs(self):
         for name, runner_args, env, observed, narrowed in [
             ("projects", ["--project=ui"], {}, 3, ["argv"]),
