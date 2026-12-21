@@ -5,6 +5,13 @@ consumers pin; see `build.json` in each release for the producing workflow run.
 
 ## [Unreleased]
 
+## [0.4.2]
+
+- Fixed the E2E observer's expansion reason for narrowed runs without a
+  baseline ([#32](https://github.com/Quality-Max/diffprowl/issues/32)).
+  The report keeps `no_baseline` and lists unmatched consumer patterns
+  separately. Test selection and baseline eligibility are unchanged.
+
 ## [0.4.1]
 
 - Added an offline [paired pytest cost calculator](docs/paired-costs.md).
