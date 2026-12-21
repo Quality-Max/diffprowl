@@ -30,7 +30,8 @@ and Appium runners that produce JUnit XML, including pytest and WebdriverIO.
 The [Playwright pilot](docs/playwright-pilot.md) shows how to verify a bounded
 plan against a full control and repeat the comparison on fresh servers.
 The [paired Playwright driver](docs/playwright-pairs.md) automates three
-isolated comparisons after full CI.
+isolated comparisons after full CI. The [E2E cost calculator](docs/e2e-costs.md)
+separates the cost of running those experiments from projected pilot savings.
 
 ## Codex prompts for pytest
 
