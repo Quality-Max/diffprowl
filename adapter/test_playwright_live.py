@@ -463,3 +463,156 @@ class ComposeStackSuite(unittest.TestCase):
         # The calendar moves past a switch day: the dated title is a new case, nothing expands.
         drift = self.observe("calendar", "base", args=at, FIXTURE_TODAY="2027-03-29")
         self.assertEqual((drift["expand_reason"], drift["new_cases"]), (None, 1))
+
+
+@unittest.skipUnless(os.environ.get("DIFFPROWL_PLAYWRIGHT_MODULES"), "requires a local Playwright installation")
+class PlaywrightPairs(unittest.TestCase):
+    def test_private_qualification(self):
+        import sys
+        from e2e import digest, REPORT_SCHEMA, BASELINE_SCHEMA
+        from playwright_pairs import REPORTER
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+            modules = Path(os.environ["DIFFPROWL_PLAYWRIGHT_MODULES"]).resolve()
+            (repo / "node_modules").symlink_to(modules)
+            (repo / ".gitignore").write_text("node_modules\ntest-results\n")
+            hook = root / "hook"
+            hook.write_text("""#!/bin/sh
+set -eu
+if [ "$1" = cleanup ]; then exit 0; fi
+ln -s "$DIFFPROWL_PLAYWRIGHT_MODULES" node_modules
+printf '{"token":"%s","environment":"fixture"}' "$PWD"
+""")
+            hook.chmod(0o700)
+
+            def git(*args):
+                return (
+                    subprocess.check_output(
+                        [
+                            "git",
+                            "-c",
+                            "user.name=test",
+                            "-c",
+                            "user.email=test@example.invalid",
+                            "-c",
+                            "commit.gpgsign=false",
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            *args,
+                        ],
+                        cwd=repo,
+                    )
+                    .decode()
+                    .strip()
+                )
+
+            git("init", "-q")
+            (repo / "order.spec.js").write_text("""const {test, expect} = require('@playwright/test');
+let seen = false;
+test('first', () => { seen = true; });
+test('second', () => { expect(seen && process.env.ORDER_BUG === '1').toBe(false); });
+""")
+            git("add", ".")
+            git("commit", "-qm", "fixture")
+            head = git("rev-parse", "HEAD")
+            subprocess.run(
+                [modules / ".bin/playwright", "test", "--list", "--workers=1", f"--reporter={REPORTER}"],
+                cwd=repo,
+                env={**os.environ, "DIFFPROWL_RESULTS_DIR": str(root)},
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            (root / "playwright.json").rename(root / "inventory.json")
+            listing = json.loads((root / "inventory.json").read_text())
+            ids = [digest(c["id"]) for c in listing["cases"]]
+            (root / "identities.json").write_text(
+                json.dumps(
+                    {
+                        digest(c["id"]): dict(
+                            project=c["project"], group=c["group"], title_path=c["titlePath"], line=c["line"]
+                        )
+                        for c in listing["cases"]
+                    }
+                )
+            )
+            (root / "baseline.json").write_text(
+                json.dumps(
+                    dict(
+                        schema=BASELINE_SCHEMA,
+                        runner="playwright",
+                        commit=head,
+                        version=listing["version"],
+                        cases=dict.fromkeys(ids, {}),
+                        evidence={"tests": dict.fromkeys(ids, {})},
+                    )
+                )
+            )
+            (root / "report.json").write_text(
+                json.dumps(
+                    dict(
+                        schema=REPORT_SCHEMA,
+                        runner="playwright",
+                        commit=head,
+                        baseline_commit=head,
+                        complete=True,
+                        shadow_only=True,
+                        narrowed=[],
+                        observed=2,
+                        not_run=0,
+                        exit_code=0,
+                        planned_before_run=ids[1:],
+                        selected=ids[1:],
+                        new_cases=0,
+                        expand_reason=None,
+                        failures=[],
+                        omitted_failures=[],
+                    )
+                )
+            )
+            (root / "selected.txt").write_text("order.spec.js > second\n")
+
+            def attempt(name, code, **env):
+                output = root / name
+                run = subprocess.run(
+                    [
+                        sys.executable,
+                        ROOT / "adapter/playwright_pairs.py",
+                        "--inputs",
+                        root,
+                        "--repo",
+                        repo,
+                        "--output",
+                        output,
+                        "--hook",
+                        hook,
+                        "--seconds",
+                        "180",
+                        "--environment",
+                        "fixture",
+                        "--workers",
+                        "1",
+                    ],
+                    env={**os.environ, "DIFFPROWL_PLAYWRIGHT_MODULES": str(modules), **env},
+                    capture_output=True,
+                )
+                result = json.loads((output / "pairs.json").read_text())
+                self.assertEqual(run.returncode, code, result.get("reason"))
+                self.assertNotIn(b"order.spec", run.stdout + run.stderr)
+                return result
+
+            good = attempt("matching", 0, ORDER_BUG="0")
+            self.assertEqual(len({a["reset_hash"] for p in good["pairs"] for a in p["arms"]}), 6)
+            bad = attempt("order", 1, ORDER_BUG="1")
+            self.assertEqual(bad["pairs"][0]["differences"]["only_full"], ids[1:])
+            (root / "selected.txt").write_text("order.spec.js\n")
+            self.assertEqual(attempt("drift", 2)["reason"], "inventory_drift")
+            report = json.loads((root / "report.json").read_text())
+            report.update(expand_reason="shared_input_changed", planned_before_run=None, selected=ids)
+            (root / "report.json").write_text(json.dumps(report))
+            fallback = attempt("fallback", 0, ORDER_BUG="0")
+            self.assertEqual([len(a["cases"]) for p in fallback["pairs"] for a in p["arms"]], [2] * 6)
+            hook.write_text('#!/bin/sh\n[ "$1" = cleanup ]\n')
+            self.assertEqual(attempt("reset", 2)["reason"], "setup_failed")
