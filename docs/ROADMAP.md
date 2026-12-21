@@ -122,15 +122,79 @@ baseline rather than selecting a flattering benchmark target.
 
 ### 4. Enable selective CI only through an explicit rollout
 
-No skip switch is added by the current work. A later change must define protected
-full-run jobs, exact baseline compatibility, audit cadence, maximum evidence age,
-manual force-full control and automatic rollback on omissions. Preserve security,
-release and integration gates unless independently qualified for selection.
+Skipping stays off. The following gates govern a future pilot
+([#8](https://github.com/Quality-Max/diffprowl/issues/8)). Accepting these
+criteria does not authorize a rollout. A separate implementation review must
+record the evidence, the owner and the decision for each gate. A missing or
+inconclusive result blocks approval.
 
-Roll out to one bounded suite first. Cold or invalid evidence runs full tests.
-Audit selection with independent full executions and retain exact failing node IDs
-without captured sensitive output. Rehearse an omitted-failure alert and restore
-full execution automatically. Rollback must not depend on DiffProwl being healthy.
+#### Pilot entry gates
+
+1. **Freeze one lane.** Complete stages 1–3 for one reviewed suite, runner,
+   trusted baseline source and allowlisted change class. Record the path rules
+   (including both sides of renames), tool versions, environment, compatible
+   inventory, maximum baseline age and numeric savings targets before collecting
+   evidence. A mixed or unclassified diff runs in full. Start a new window if
+   the selection policy or compatibility rules change.
+2. **Observe 30 distinct qualifying PRs within 60 days.** Count one revision per
+   PR using the [study protocol](ci-study-protocol.md#count-prs-once). Apply the
+   window to the proposed class. The first 10 are a checkpoint. Keep the
+   first baseline-backed attempt even when incomplete. Require an independent
+   complete full control for every cohort revision before approval. Never
+   replace a missing result with a more favorable PR.
+   Report exclusions, expansions, narrower plans, failing runs and failing cases.
+   Compare the original plan before any post-run expansion.
+   Require zero omitted observed failures across **all** attempts, including
+   retries and superseded revisions with comparable evidence. Investigate every
+   suspected miss. A confirmed miss requires a fix and a fresh window.
+3. **Exercise actual subsets.** Compare selected and full outcomes on identical
+   revisions using [three isolated pairs](ci-study-protocol.md#run-paired-controls)
+   per revision. Require zero omitted failures and zero unresolved outcome
+   differences. A full failure missing from the subset counts as a miss even
+   when the plan selected that test. If no bounded plan encounters a real
+   failure, stay in observation and run a known-failure replay separately.
+   Seeded faults never count toward the 30 PRs. Keep the full run authoritative
+   during qualification.
+4. **Show positive net savings.** For both CPU and runner wall time, subtract
+   modeled execution, preparation, independent audits and allocated profile
+   costs from the ordinary full-run cost. Charge retrieval, observer overhead,
+   publication, refresh and transfer once each. Charge full execution on fallback
+   plus work already done. Include cold starts in the rollout budget. Require
+   strictly positive totals meeting both predeclared targets over the pilot
+   cohort. Report measured and modeled values separately. The six sampled
+   revisions in the [paired study](paired-costs.md#reading-the-result) can
+   justify further measurement only. Collect the missing pairs and costs before
+   claiming cohort savings. Preapprove extra measurement capacity before
+   extending the study. Stop at the agreed budget. Test counts alone cannot
+   pass this gate.
+5. **Rehearse rollback.** Inject a missed failure and a planner outage. Verify
+   the alert reaches the owner, the affected revision runs in full, and the next
+   eligible job runs in full with DiffProwl unavailable. Record both drills.
+
+#### Runtime rules for an approved pilot
+
+- Always run the full suite on every default-branch push and before every
+  release. Preserve required checks and security, release and integration jobs.
+  Only trusted, complete, green full runs may publish a baseline.
+- Check the operator-controlled opt-in and the **full-ci** override before
+  invoking the planner. Run full if the opt-in is off, the setting is missing
+  or unreadable, or an operator requests **full-ci**.
+  Any expansion reason, incompatible, stale or unverifiable evidence, planner
+  error or inability to apply the exact plan forces full execution.
+- Force full execution if any suite test failed in the last five completed
+  full runs, including failures that passed on retry. Missing history also
+  forces full execution. A failing selected run triggers a full diagnostic
+  run and retains its failure status.
+- Audit every fifth bounded plan with an additional independent full run on
+  the same revision. Count across PRs in lane order and persist the counter.
+  A fallback never counts as an audit. If the counter is unavailable, run full.
+- On a suspected omission, incomplete audit or outcome disagreement, block
+  selection automatically, alert the owner and require a complete full result
+  for that revision. Keep exact case IDs private. Operators must be able to
+  disable the pilot by configuration alone, without editing CI YAML or calling
+  DiffProwl. Resume only after investigation and explicit review of the gates.
+
+#### Additional E2E requirements
 
 Before an E2E suite skips anything:
 
